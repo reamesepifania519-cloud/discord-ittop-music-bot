@@ -13,7 +13,7 @@ docker compose up -d --build
 docker compose logs -f bot
 ```
 
-Команда `docker compose down` остановит бота и сохранит треки в томе `music`. Флаг `-v` удаляет том вместе с библиотекой. При каждом пуше в main GitHub Actions проверяет сборку и запуск без токена.
+Команда `docker compose down` остановит бота и сохранит треки в томе `music`. Флаг `-v` удаляет том вместе с библиотекой.
 
 ## Запуск без Docker
 
@@ -60,3 +60,14 @@ docker compose logs -f bot
 - Библиотека общая для участников сервера. Общей квоты на диск нет. На открытом сервере ограничьте доступ к загрузкам и редактированию плейлистов через настройки команд интеграции Discord.
 
 Для локальной проверки выполните `cargo test --locked`.
+
+## GHCR и Kubernetes
+
+При пуше в `main` или ручном запуске Docker workflow на `main` GitHub Actions собирает образ для Linux AMD64 и проверяет запуск без токена. После успешной проверки один образ публикуется в `ghcr.io/aquadevv/discord-ittop-music` с тегами `sha-<полный SHA коммита>` и `latest`. Для публикации используется временный `GITHUB_TOKEN`.
+
+Манифесты для Argo CD подготовлены в репозитории [k8s-gitops](https://github.com/aquadevv/k8s-gitops) в каталоге `apps/discord-ittop-music`. Перед включением приложения заполните в OpenBao два пути:
+
+- `k8s-gitops/discord-ittop-music` — поле `DISCORD_TOKEN`.
+- `k8s-gitops/ghcr` — поля `PULL_USERNAME` и `PULL_TOKEN` для чтения приватного пакета GHCR. Используйте отдельный GitHub PAT classic с `read:packages` от аккаунта с доступом к пакету.
+
+Для обновления измените тег образа в GitOps на проверенный `sha-...` и отправьте изменение в `master` через ревью. Для отката верните предыдущий тег. Публикация `latest` сама по себе не перезапускает бота.
