@@ -1,0 +1,16 @@
+services:
+  bot:
+    build: .
+    image: discord-ittop-music:local
+    restart: unless-stopped
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?Set DISCORD_TOKEN in .env}
+    volumes:
+      - music:/app/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  music:
