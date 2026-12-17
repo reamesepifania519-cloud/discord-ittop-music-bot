@@ -26,7 +26,7 @@ jobs:
       - name: Build bot
         run: |
           DISCORD_TOKEN=placeholder docker compose config --quiet
-          docker build --pull \
+          docker build --pull --provenance=false --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:sha-$GITHUB_SHA" .
