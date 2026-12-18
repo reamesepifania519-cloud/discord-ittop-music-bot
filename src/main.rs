@@ -1,3 +1,4 @@
+mod import;
 mod library;
 mod player;
 use anyhow::{Context as _, Result, ensure};
@@ -26,8 +27,16 @@ fn commands() -> Vec<CreateCommand> {
     };
     vec![
         cmd("upload", "Сохранить MP3 или WAV")
-            .add_option(opt(Attachment, "file", "Аудиофайл до 25 МиБ"))
-            .add_option(track()),
+            .add_option(track())
+            .add_option(opt(Attachment, "file", "Аудиофайл до 25 МиБ").required(false))
+            .add_option(
+                opt(
+                    String,
+                    "url",
+                    "Прямая HTTPS-ссылка на MP3 или WAV в S3 до 25 МиБ",
+                )
+                .required(false),
+            ),
         cmd("tracks", "Библиотека сервера").add_option(page()),
         cmd("play", "Включить трек или добавить в очередь").add_option(track()),
         cmd("playlist_add", "Добавить трек в плейлист или создать новый")
@@ -130,26 +139,26 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
     let name = c.data.name.as_str();
     if name == "upload" {
         let title = arg("track")?;
-        let file = c
-            .data
-            .resolved
-            .attachments
-            .values()
-            .next()
-            .context("Прикрепите файл")?;
-        ensure!(file.size <= 25 * 1024 * 1024, "Максимум 25 МиБ");
-        let ext = file
-            .filename
-            .rsplit_once('.')
-            .context("Нужен MP3 или WAV")?
-            .1
-            .to_ascii_lowercase();
-        ensure!(matches!(ext.as_str(), "wav" | "mp3"), "Нужен MP3 или WAV");
-        let filename = format!("{}.{}", file.id, ext);
-        let data = file
-            .download()
-            .await
-            .context("Не удалось скачать вложение")?;
+        let _permit = import::permit()?;
+        ensure!(
+            !s.state.lock().await.library.tracks.contains_key(title),
+            "Название уже занято"
+        );
+        let (data, ext) = match (c.data.resolved.attachments.values().next(), option("url")) {
+            (Some(file), None) => {
+                ensure!(file.size <= 25 * 1024 * 1024, "Максимум 25 МиБ");
+                let ext = import::extension(&file.filename)?;
+                (
+                    file.download()
+                        .await
+                        .context("Не удалось скачать вложение")?,
+                    ext,
+                )
+            }
+            (None, Some(_)) => import::download(arg("url")?).await?,
+            _ => anyhow::bail!("Укажите только один источник: файл или ссылку S3"),
+        };
+        let filename = format!("{}.{}", c.id, ext);
         let data = tokio::task::spawn_blocking(move || validate_audio(data, &ext))
             .await?
             .context("Аудиофайл повреждён или формат не поддерживается")?;

@@ -603,6 +603,7 @@ name = "discord-ittop-music"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "reqwest",
  "serde",
  "serde_json",
  "serenity",
