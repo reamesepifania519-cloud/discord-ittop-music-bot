@@ -243,40 +243,96 @@ fn transcript(response: &Value) -> Result<String> {
         response["status"] == "completed",
         "Google не завершил распознавание"
     );
-    let steps = response["steps"]
-        .as_array()
-        .context("Нет steps в ответе Google")?;
+    if let Some(text) = response["output_text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Ok(text.to_owned());
+    }
     let mut parts = Vec::new();
-    for step in steps.iter().filter(|step| step["type"] == "model_output") {
-        for part in step["content"]
-            .as_array()
-            .context("Нет content в ответе Google")?
-        {
-            if let Some(text) = part["text"].as_str() {
-                parts.push(text);
+    if let Some(steps) = response.get("steps").filter(|v| !v.is_null()) {
+        for step in steps.as_array().context("Некорректный формат steps")? {
+            if step["type"] == "model_output" {
+                append_text(&step["content"], &mut parts)?;
             }
         }
+    }
+    if parts.is_empty() {
+        append_text(&response["outputs"], &mut parts)?;
     }
     Ok(parts.join(" "))
 }
 
-async fn fallback(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
+fn append_text<'a>(content: &'a Value, parts: &mut Vec<&'a str>) -> Result<()> {
+    if !content.is_null() {
+        for part in content
+            .as_array()
+            .context("Некорректный формат результата Google")?
+        {
+            if (part["type"] == "text" || part.get("type").is_none())
+                && let Some(text) = part["text"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                parts.push(text);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_audio(pcm: &mut [u8]) -> u16 {
+    let samples = pcm.as_chunks_mut::<2>().0;
+    let peak = samples
+        .iter()
+        .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    // Boost quiet Discord microphones without clipping or amplifying silence.
+    if peak > 0 && peak < 12000 {
+        let gain = (24000 / peak).min(8) as i16;
+        for sample in samples {
+            *sample = (i16::from_le_bytes(*sample) * gain).to_le_bytes();
+        }
+    }
+    peak
+}
+
+async fn fallback(key: &str, mut pcm: Vec<u8>) -> Result<Option<VoiceAction>> {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client")
     });
+    let peak = prepare_audio(&mut pcm);
     let response = CLIENT
         .post("https://generativelanguage.googleapis.com/v1beta/interactions")
         .header("x-goog-api-key", key.trim())
-        .json(&google_request(pcm))
+        .json(&google_request(&pcm))
         .timeout(Duration::from_secs(4))
         .send()
         .await?
         .error_for_status()?;
 
-    Ok(action(&transcript(&response.json().await?)?, &NAME))
+    let body: Value = response.json().await?;
+    let text = transcript(&body)?;
+    if text.is_empty() {
+        let fields = body
+            .as_object()
+            .context("Нет объекта ответа Google")?
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        println!(
+            "Gemini Transcribe без текста, пик PCM {peak}/32768, поля {}",
+            fields.join(", ")
+        );
+        return Ok(None);
+    }
+    let command = action(&text, &NAME);
+    if command.is_some() {
+        println!("Команда распознана через Gemini Transcribe");
+    }
+    Ok(command)
 }
 
 async fn live(key: &str, audio: AudioStream) -> Result<Option<VoiceAction>> {
@@ -395,7 +451,7 @@ async fn voice_action(backend: &Backend, speech: Speech) -> Result<Option<VoiceA
                     "Gemini Live: {err:#}. Перехожу на Gemini Transcribe ({} мс)",
                     pcm.len() / 32
                 );
-                fallback(key, &pcm).await.context("Gemini Transcribe")
+                fallback(key, pcm).await.context("Gemini Transcribe")
             }
             result => result,
         },
@@ -655,6 +711,12 @@ impl EventHandler for Listener {
                     return None;
                 };
                 let user = UserId::new(user_id.0);
+                if user == self.ctx.cache.current_user().id
+                    || self.ctx.cache.user(user).is_some_and(|u| u.bot)
+                {
+                    speakers.remove(&state.ssrc);
+                    return None;
+                }
                 if speakers.get(&state.ssrc).map(|s| s.user) != Some(user)
                     && let Some(speaker) = Speaker::new(user)
                 {
@@ -895,6 +957,38 @@ mod tests {
         );
         reply["status"] = json!("in_progress");
         assert!(transcript(&reply).is_err());
+    }
+
+    #[test]
+    fn completed_transcriptions_without_steps() {
+        for reply in [
+            json!({"status":"completed","output_text":"Дима, пауза"}),
+            json!({"status":"completed","outputs":[{"type":"text","text":"Дима, пауза"}]}),
+        ] {
+            assert_eq!(transcript(&reply).unwrap(), "Дима, пауза");
+        }
+        for reply in [
+            json!({"status":"completed"}),
+            json!({"status":"completed","steps":null,"outputs":[]}),
+            json!({"status":"completed","steps":[{"type":"user_input","content":[{"type":"text","text":"Дима, стоп"}]}]}),
+        ] {
+            assert!(transcript(&reply).unwrap().is_empty());
+        }
+        assert!(transcript(&json!({"status":"completed","steps":42})).is_err());
+    }
+
+    #[test]
+    fn quiet_audio_is_boosted_without_clipping() {
+        for (input, expected) in [
+            (0i16, 0i16),
+            (-100, -800),
+            (11000, 22000),
+            (i16::MIN, i16::MIN),
+        ] {
+            let mut pcm = input.to_le_bytes();
+            assert_eq!(prepare_audio(&mut pcm), input.unsigned_abs());
+            assert_eq!(i16::from_le_bytes(pcm), expected);
+        }
     }
 
     #[tokio::test]
