@@ -8,7 +8,7 @@ case "${VOICE_ENABLED:-true}" in
 esac
 GEMINI_API_KEY=${GEMINI_API_KEY:-}
 if [[ -n "${GEMINI_API_KEY//[[:space:]]/}" ]]; then
-    echo "Голосовые команды включены (Gemini 3.1 Flash Live Preview)"
+    echo "Голосовые команды включены (Gemini 3.8 Live)"
 else
     echo "Голосовые команды выключены"
 fi
