@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, mpsc},
     time::{timeout, timeout_at},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -193,7 +193,23 @@ fn live_action(call: &Value, heard: &str, name: &str) -> Option<VoiceAction> {
     }
 }
 
-async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
+type AudioStream = mpsc::UnboundedReceiver<Option<Vec<u8>>>;
+
+enum Speech {
+    Live(AudioStream),
+    Recorded(Vec<u8>),
+}
+
+fn audio_frame(chunk: &[u8]) -> Message {
+    Message::text(json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(chunk)}}}).to_string())
+}
+
+fn simple_control(heard: &str) -> Option<VoiceAction> {
+    action(heard, &NAME)
+        .filter(|(cmd, _)| matches!(*cmd, "pause" | "resume" | "up" | "down" | "skip"))
+}
+
+async fn live(key: &str, audio: AudioStream) -> Result<Option<VoiceAction>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into_client_request()?;
     let mut token = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(key.trim())?;
@@ -202,12 +218,12 @@ async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
     let (socket, _) = timeout(Duration::from_secs(4), connect_async(request))
         .await
         .context("Таймаут подключения к Gemini Live")??;
-    live_session(socket, pcm).await
+    live_session(socket, audio).await
 }
 
 async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
-    pcm: &[u8],
+    mut audio: AudioStream,
 ) -> Result<Option<VoiceAction>> {
     socket
         .send(Message::text(live_setup(&NAME).to_string()))
@@ -223,6 +239,7 @@ async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 eprintln!("Gemini Live пропустил команду без подтверждённого обращения");
                 return Ok(None);
             }
+            Err(_) if !heard.is_empty() => return Ok(simple_control(&heard)),
             Err(e) => return Err(e).context(stage),
         };
         match frame {
@@ -240,16 +257,20 @@ async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             socket
                 .send(Message::text(r#"{"realtimeInput":{"activityStart":{}}}"#))
                 .await?;
-            // Give Live enough silence to recognize both ends of a short command.
-            for chunk in [0u8; 9600]
-                .chunks(3200)
-                .chain(pcm.chunks(3200))
-                .chain([0u8; 25600].chunks(3200))
-            {
-                let audio = json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(chunk)}}});
-                socket.send(Message::text(audio.to_string())).await?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            socket.send(audio_frame(&[0; 9600])).await?;
+            loop {
+                match audio.recv().await {
+                    Some(Some(data)) => {
+                        for chunk in data.chunks(3200) {
+                            socket.send(audio_frame(chunk)).await?;
+                        }
+                    }
+                    Some(None) => break,
+                    // Disconnected speaker or overlong phrase, never act on a fragment.
+                    None => return Ok(None),
+                }
             }
+            socket.send(audio_frame(&[0; 16000])).await?;
             socket
                 .send(Message::text(r#"{"realtimeInput":{"activityEnd":{}}}"#))
                 .await?;
@@ -260,6 +281,9 @@ async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let content = &event["serverContent"];
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             heard.push_str(text);
+            if simple_control(&heard).is_some() {
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(1500));
+            }
         }
         if let Some(calls) = event["toolCall"]["functionCalls"].as_array() {
             let [single] = calls.as_slice() else {
@@ -278,16 +302,22 @@ async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         {
             return Ok(live_action(call, &heard, &NAME));
         }
-        if content["turnComplete"] == true || event.get("toolCallCancellation").is_some() {
+        if event.get("toolCallCancellation").is_some() || content["interrupted"] == true {
             return Ok(None);
+        }
+        if content["turnComplete"] == true {
+            return Ok(simple_control(&heard));
         }
     }
 }
 
-async fn voice_action(backend: &Backend, pcm: Vec<u8>) -> Result<Option<VoiceAction>> {
-    match backend {
-        Backend::Vosk(url) => Ok(action(&recognize(url, pcm).await?, &NAME)),
-        Backend::Google(key) => live(key, &pcm).await,
+async fn voice_action(backend: &Backend, speech: Speech) -> Result<Option<VoiceAction>> {
+    match (backend, speech) {
+        (Backend::Vosk(url), Speech::Recorded(pcm)) => {
+            Ok(action(&recognize(url, pcm).await?, &NAME))
+        }
+        (Backend::Google(key), Speech::Live(audio)) => live(key, audio).await,
+        _ => Ok(None),
     }
 }
 
@@ -357,6 +387,7 @@ struct Speaker {
     decoder: OpusDecoder,
     last_seq: Option<u16>,
     phrase: Phrase,
+    stream: Option<(mpsc::UnboundedSender<Option<Vec<u8>>>, usize)>,
     pcm_buf: [i16; MAX_FRAME_SAMPLES],
 }
 
@@ -374,8 +405,38 @@ impl Speaker {
             decoder,
             last_seq: None,
             phrase: Phrase::default(),
+            stream: None,
             pcm_buf: [0; MAX_FRAME_SAMPLES],
         })
+    }
+
+    fn poll_speech(&mut self, now: Instant, google: bool) -> Option<Speech> {
+        let mut start = None;
+        let pcm = &self.phrase.pcm;
+        if google && (MIN_PHRASE_BYTES..=MAX_PHRASE_BYTES).contains(&pcm.len()) {
+            // At most five seconds of audio can enter this channel.
+            let (tx, sent) = self.stream.get_or_insert_with(|| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                start = Some(Speech::Live(rx));
+                (tx, 0)
+            });
+            if *sent < pcm.len() {
+                let _ = tx.send(Some(pcm[*sent..].to_vec()));
+                *sent = pcm.len();
+            }
+        }
+        if let Some(phrase) = self.phrase.take_if_silent(now) {
+            self.last_seq = None;
+            if !google {
+                return phrase.map(Speech::Recorded);
+            }
+            if let Some((tx, _)) = self.stream.take()
+                && phrase.is_some()
+            {
+                let _ = tx.send(None);
+            }
+        }
+        start
     }
 
     fn push_rtp(
@@ -408,6 +469,7 @@ struct Listener {
     saw_empty_opus: Arc<AtomicBool>,
     saw_audio: Arc<AtomicBool>,
     decode_errors: Arc<AtomicU64>,
+    last_command: Arc<AtomicU64>,
 }
 
 pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>) {
@@ -422,6 +484,7 @@ pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>
         saw_empty_opus: Arc::new(AtomicBool::new(false)),
         saw_audio: Arc::new(AtomicBool::new(false)),
         decode_errors: Arc::new(AtomicU64::new(0)),
+        last_command: Default::default(),
     };
     let mut guard = call.lock().await;
     for event in [
@@ -437,6 +500,7 @@ pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>
 
     let flusher = listener.clone();
     tokio::spawn(async move {
+        let mut sequence = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
             interval.tick().await;
@@ -448,17 +512,17 @@ pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>
             {
                 let mut speakers = flusher.speakers.lock().await;
                 for speaker in speakers.values_mut() {
-                    if let Some(maybe_pcm) = speaker.phrase.take_if_silent(now) {
-                        speaker.last_seq = None;
-                        if let Some(pcm) = maybe_pcm {
-                            ready.push((speaker.user, pcm));
-                        }
+                    if let Some(speech) =
+                        speaker.poll_speech(now, matches!(*BACKEND, Some(Backend::Google(_))))
+                    {
+                        ready.push((speaker.user, speech));
                     }
                 }
             }
-            for (user, pcm) in ready {
+            for (user, speech) in ready {
                 let handler = flusher.clone();
-                tokio::spawn(async move { handler.handle(user, pcm).await });
+                sequence += 1;
+                tokio::spawn(async move { handler.handle(user, speech, sequence).await });
             }
         }
     });
@@ -546,20 +610,22 @@ impl EventHandler for Listener {
 }
 
 impl Listener {
-    async fn handle(&self, user: UserId, pcm: Vec<u8>) {
-        static LIMIT: Semaphore = Semaphore::const_new(1);
-        let Ok(Ok(permit)) = timeout(Duration::from_secs(1), LIMIT.acquire()).await else {
+    async fn handle(&self, user: UserId, speech: Speech, sequence: u64) {
+        static LIVE: Semaphore = Semaphore::const_new(3);
+        static LOCAL: Semaphore = Semaphore::const_new(1);
+        let limit = if matches!(speech, Speech::Live(_)) {
+            &LIVE
+        } else {
+            &LOCAL
+        };
+        let Ok(Ok(permit)) = timeout(Duration::from_secs(1), limit.acquire()).await else {
             return;
         };
         let Some(backend) = BACKEND.as_ref() else {
             return;
         };
         let service = provider().unwrap();
-        println!(
-            "Фраза отправлена в {service} ({:.2} с)",
-            pcm.len() as f32 / SECOND_BYTES as f32
-        );
-        let result = match timeout(Duration::from_secs(12), voice_action(backend, pcm)).await {
+        let result = match timeout(Duration::from_secs(15), voice_action(backend, speech)).await {
             Ok(Ok(text)) => text,
             Ok(Err(e)) => {
                 eprintln!("Не удалось распознать речь через {service}: {e:#}");
@@ -587,6 +653,10 @@ impl Listener {
             eprintln!("Голосовая команда {command} отклонена: {e:#}");
             return;
         }
+        // A delayed response must not undo a newer command in this call.
+        if self.last_command.load(Ordering::Relaxed) >= sequence {
+            return;
+        }
         let result = if matches!(command, "play" | "play_playlist") {
             match select_tracks(&mut player, command == "play_playlist", &title) {
                 Ok(()) => player.start(s).await,
@@ -597,6 +667,7 @@ impl Listener {
         };
         match result {
             Ok(()) => {
+                self.last_command.store(sequence, Ordering::Relaxed);
                 println!("Голосовая команда выполнена: {command}");
                 player.refresh(s).await;
             }
@@ -660,12 +731,72 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let result = timeout(Duration::from_secs(2), live_session(client, &[]))
-                .await
-                .unwrap()
-                .unwrap();
+            let result = timeout(
+                Duration::from_secs(2),
+                live_session(client, mpsc::unbounded_channel().1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(result, addressed.then(|| ("pause", String::new())));
         }
+    }
+
+    #[tokio::test]
+    async fn live_sends_audio_before_end_and_handles_missing_tool() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (client, server) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(live_session(client, rx));
+        timeout(Duration::from_secs(3), async {
+            server.next().await.unwrap().unwrap();
+            server.send(Message::text(r#"{"setupComplete":{}}"#)).await.unwrap();
+            tx.send(Some(vec![1, 2])).unwrap();
+            for expected in [r#"{"realtimeInput":{"activityStart":{}}}"#.into(), audio_frame(&[0;9600]), audio_frame(&[1,2])] {
+                assert_eq!(server.next().await.unwrap().unwrap(), expected);
+            }
+            tx.send(None).unwrap();
+            server.next().await.unwrap().unwrap();
+            assert_eq!(server.next().await.unwrap().unwrap(), Message::text(r#"{"realtimeInput":{"activityEnd":{}}}"#));
+            let event = json!({"serverContent":{"inputTranscription":{"text":format!("{}, пауза", *NAME)}}});
+            server.send(Message::text(event.to_string())).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap().unwrap().0,"pause");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streams_before_silence_and_aborts_overflow() {
+        let mut speaker = Speaker::new(UserId::new(1)).unwrap();
+        let now = Instant::now();
+        for overflow in [false, true] {
+            speaker.phrase.push(&[1; 6000], now);
+            let Some(Speech::Live(mut rx)) = speaker.poll_speech(now, true) else {
+                panic!()
+            };
+            assert_eq!(rx.try_recv().unwrap().unwrap().len(), 12000);
+            speaker.phrase.push(&[2; 320], now);
+            assert!(speaker.poll_speech(now, true).is_none());
+            assert_eq!(rx.try_recv().unwrap().unwrap().len(), 640);
+            if overflow {
+                speaker.phrase.push(&vec![1; MAX_PHRASE_BYTES / 2], now);
+            }
+            assert!(speaker.poll_speech(now + SILENCE_GAP, true).is_none());
+            assert_eq!(rx.recv().await, (!overflow).then_some(None));
+        }
+    }
+
+    #[test]
+    fn fallback_only_accepts_direct_controls() {
+        assert_eq!(
+            simple_control(&format!("{}, пауза", *NAME)).unwrap().0,
+            "pause"
+        );
+        for words in ["стоп", "пауза не нужна", "включи песню"] {
+            assert!(simple_control(&format!("{}, {words}", *NAME)).is_none());
+        }
+        assert!(simple_control("пауза").is_none());
     }
 
     #[test]
