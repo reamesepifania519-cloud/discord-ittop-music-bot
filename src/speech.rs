@@ -46,7 +46,7 @@ static KEY: LazyLock<Option<String>> = LazyLock::new(|| {
 });
 
 pub fn provider() -> Option<&'static str> {
-    KEY.as_ref().map(|_| "Gemini 3.8 Live")
+    KEY.as_ref().map(|_| "Gemini 4 Live")
 }
 
 pub static NAME: LazyLock<String> = LazyLock::new(|| {
@@ -249,13 +249,14 @@ fn live_setup(name: &str) -> Value {
         "Ты управляешь музыкой в Discord. Русская речь. Твоё имя — {name}. Вызови music ровно один раз, без ответа голосом. Определи намерение по смыслу, не требуй точных слов. Если речь не начинается с обращения по имени, просьба отрицается, неясна или это разговор, выбирай ignore. pause — временная пауза, resume — продолжить, skip — следующий трек, stop — остановить и очистить очередь, one/all/off — повтор трека/очереди/выключить повтор, volume — установить явно названную громкость level в процентах от 0 до 100, up/down — громче/тише без точного уровня, shuffle — перемешать, play/play_playlist — включить песню/плейлист с указанным названием title. Не придумывай названия."
     );
     json!({"setup":{
-        "model":"models/gemini-3.8-live",
+        "model":"models/gemini-4-live",
         "generationConfig":{"responseModalities":["AUDIO"]},
         "systemInstruction":{"parts":[{"text":instructions}]},
-        "inputAudioTranscription":{},
+        "inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[name,"пауза","музыку","потише","громкость"]},
         "realtimeInputConfig":{"automaticActivityDetection":{"prefixPaddingMs":300,"silenceDurationMs":600}},
         "tools":[{"functionDeclarations":[{
             "name":"music","description":"Choose a single music player command or ignore.",
+            "behavior":"BLOCKING",
             "parameters":{"type":"OBJECT","required":["action"],"properties":{
                 "action":{"type":"STRING","enum":ACTIONS},
                 "level":{"type":"INTEGER","description":"Absolute volume percentage, 0 to 100, only for volume"},
@@ -805,7 +806,7 @@ mod tests {
         timeout(Duration::from_secs(3), async {
             let init = server.next().await.unwrap().unwrap();
             let setup: Value = serde_json::from_slice(&init.into_data()).unwrap();
-            assert_eq!(setup["setup"]["model"], "models/gemini-3.8-live");
+            assert_eq!(setup["setup"]["model"], "models/gemini-4-live");
             assert!(setup["setup"]["inputAudioTranscription"].is_object());
             server.send(Message::text(r#"{"setupComplete":{}}"#)).await.unwrap();
             tx.send(Some(vec![1, 2])).unwrap();
