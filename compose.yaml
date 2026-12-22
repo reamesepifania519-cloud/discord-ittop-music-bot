@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?Set DISCORD_TOKEN in .env}
+      VOICE_ENABLED: ${VOICE_ENABLED:-true}
+      VOICE_NAME: ${VOICE_NAME:-Дима}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_BUCKET: ${S3_BUCKET:-}
       S3_REGION: ${S3_REGION:-}
