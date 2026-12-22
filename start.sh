@@ -6,7 +6,7 @@ case "${VOICE_ENABLED:-true}" in
     true|1)
         GEMINI_API_KEY=${GEMINI_API_KEY:-}
         if [[ -n "${GEMINI_API_KEY//[[:space:]]/}" ]]; then
-            echo "Голосовые команды включены (Gemini 4 Live)"
+            echo "Голосовые команды включены (Gemini 3.1 Flash Live Preview)"
         elif [[ -z "${VOSK_URL:-}" && -n "${DISCORD_TOKEN:-}" ]]; then
             export VOSK_URL=ws://127.0.0.1:2700
             env -i PATH="$PATH" HOME=/tmp OPENBLAS_NUM_THREADS=1 VOSK_SERVER_INTERFACE=127.0.0.1 \

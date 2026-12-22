@@ -140,6 +140,17 @@ impl Player {
         Ok(())
     }
 
+    pub fn set_volume(&mut self, volume: u8) -> Result<()> {
+        ensure!(volume <= 100, "Громкость должна быть от 0 до 100");
+        self.handle
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Очередь пуста"))?
+            .set_volume(f32::from(volume) / 100.0)
+            .map_err(|_| anyhow::anyhow!("Трек уже завершён"))?;
+        self.volume = volume;
+        Ok(())
+    }
+
     pub async fn control(&mut self, server: &Arc<Server>, action: &str) -> Result<()> {
         ensure!(self.active(), "Очередь пуста");
         match action {
@@ -157,12 +168,7 @@ impl Player {
                 } else {
                     self.volume.saturating_sub(10)
                 };
-                self.handle
-                    .as_ref()
-                    .unwrap()
-                    .set_volume(f32::from(volume) / 100.0)
-                    .map_err(|_| anyhow::anyhow!("Трек уже завершён"))?;
-                self.volume = volume;
+                self.set_volume(volume)?;
             }
             "skip" | "stop" => {
                 if action == "stop" {

@@ -53,7 +53,7 @@ static BACKEND: LazyLock<Option<Backend>> = LazyLock::new(|| {
 
 pub fn provider() -> Option<&'static str> {
     Some(match BACKEND.as_ref()? {
-        Backend::Google(_) => "Gemini 4 Live",
+        Backend::Google(_) => "Gemini 3.1 Flash Live Preview",
         Backend::Vosk(_) => "Vosk",
     })
 }
@@ -83,6 +83,73 @@ fn normalize(text: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn volume_level(command: &str) -> Option<u8> {
+    let request = command.strip_suffix(" пожалуйста").unwrap_or(command);
+    let request = ["поставь ", "установи ", "сделай ", "выставь "]
+        .iter()
+        .find_map(|prefix| request.strip_prefix(prefix))
+        .unwrap_or(request);
+    let level = request.strip_prefix("громкость ")?;
+    let level = level
+        .strip_prefix("на ")
+        .or_else(|| level.strip_prefix("до "))
+        .unwrap_or(level);
+    let level = [" процентов", " процента", " процент"]
+        .iter()
+        .find_map(|suffix| level.strip_suffix(suffix))
+        .unwrap_or(level);
+    if let Ok(value) = level.parse::<u8>() {
+        return (value <= 100).then_some(value);
+    }
+    let small = [
+        "ноль",
+        "один",
+        "два",
+        "три",
+        "четыре",
+        "пять",
+        "шесть",
+        "семь",
+        "восемь",
+        "девять",
+        "десять",
+        "одиннадцать",
+        "двенадцать",
+        "тринадцать",
+        "четырнадцать",
+        "пятнадцать",
+        "шестнадцать",
+        "семнадцать",
+        "восемнадцать",
+        "девятнадцать",
+    ];
+    if level == "сто" {
+        return Some(100);
+    }
+    if let Some(n) = small.iter().position(|&word| word == level) {
+        return Some(n as u8);
+    }
+    let (tens, units) = level.split_once(' ').unwrap_or((level, ""));
+    let tens = [
+        "двадцать",
+        "тридцать",
+        "сорок",
+        "пятьдесят",
+        "шестьдесят",
+        "семьдесят",
+        "восемьдесят",
+        "девяносто",
+    ]
+    .iter()
+    .position(|&word| word == tens)?;
+    let units = if units.is_empty() {
+        0
+    } else {
+        1 + small[1..10].iter().position(|&word| word == units)?
+    };
+    Some(((tens + 2) * 10 + units) as u8)
 }
 
 fn volume_request(command: &str) -> Option<&'static str> {
@@ -119,6 +186,17 @@ fn action(text: &str, name: &str) -> Option<(&'static str, String)> {
         "выключи повтор" | "отключи повтор" => "off",
         "перемешай" | "перемешай очередь" => "shuffle",
         _ => {
+            if let Some(level) = volume_level(command) {
+                // Normalization strips minus signs alongside punctuation.
+                if text
+                    .split(['-', '−'])
+                    .skip(1)
+                    .any(|s| s.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    return None;
+                }
+                return Some(("volume", level.to_string()));
+            }
             if let Some(volume) = volume_request(command) {
                 return Some((volume, String::new()));
             }
@@ -168,6 +246,7 @@ const ACTIONS: &[&str] = &[
     "off",
     "up",
     "down",
+    "volume",
     "shuffle",
     "play",
     "play_playlist",
@@ -176,19 +255,19 @@ const ACTIONS: &[&str] = &[
 
 fn live_setup(name: &str) -> Value {
     let instructions = format!(
-        "Ты управляешь музыкой в Discord. Русская речь. Твоё имя — {name}. Вызови music ровно один раз, без ответа голосом. Определи намерение по смыслу, не требуй точных слов. Если речь не начинается с обращения по имени, просьба отрицается, неясна или это разговор, выбирай ignore. pause — временная пауза, resume — продолжить, skip — следующий трек, stop — остановить и очистить очередь, one/all/off — повтор трека/очереди/выключить повтор, up/down — громче/тише, shuffle — перемешать, play/play_playlist — включить песню/плейлист с указанным названием title. Не придумывай названия."
+        "Ты управляешь музыкой в Discord. Русская речь. Твоё имя — {name}. Вызови music ровно один раз, без ответа голосом. Определи намерение по смыслу, не требуй точных слов. Если речь не начинается с обращения по имени, просьба отрицается, неясна или это разговор, выбирай ignore. pause — временная пауза, resume — продолжить, skip — следующий трек, stop — остановить и очистить очередь, one/all/off — повтор трека/очереди/выключить повтор, volume — установить явно названную громкость level в процентах от 0 до 100, up/down — громче/тише без точного уровня, shuffle — перемешать, play/play_playlist — включить песню/плейлист с указанным названием title. Не придумывай названия."
     );
     json!({"setup":{
-        "model":"models/gemini-4-live",
+        "model":"models/gemini-3.1-flash-live-preview",
         "generationConfig":{"responseModalities":["AUDIO"]},
         "systemInstruction":{"parts":[{"text":instructions}]},
-        "inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[name,"пауза","музыку","потише"]},
+        "inputAudioTranscription":{},
         "realtimeInputConfig":{"automaticActivityDetection":{"prefixPaddingMs":300,"silenceDurationMs":600}},
         "tools":[{"functionDeclarations":[{
             "name":"music","description":"Choose a single music player command or ignore.",
-            "behavior":"BLOCKING",
             "parameters":{"type":"OBJECT","required":["action"],"properties":{
                 "action":{"type":"STRING","enum":ACTIONS},
+                "level":{"type":"INTEGER","description":"Absolute volume percentage, 0 to 100, only for volume"},
                 "title":{"type":"STRING","description":"Only the song or playlist title, without the command"}
             }}
         }]}]
@@ -203,10 +282,17 @@ fn live_action(call: &Value, heard: &str, name: &str) -> Option<VoiceAction> {
     let command = ACTIONS.iter().copied().find(|&a| args["action"] == a)?;
     match command {
         "ignore" => None,
+        "volume" => {
+            let level = args["level"].as_u64()?;
+            (level <= 100).then(|| (command, level.to_string()))
+        }
         "play" | "play_playlist" => {
             let title = normalize(args["title"].as_str()?);
             (!title.is_empty()).then_some((command, title))
         }
+        "up" | "down" => action(heard, name)
+            .filter(|(cmd, _)| *cmd == "volume")
+            .or_else(|| Some((command, String::new()))),
         _ => Some((command, String::new())),
     }
 }
@@ -224,7 +310,7 @@ fn audio_frame(chunk: &[u8]) -> Message {
 
 fn simple_control(heard: &str) -> Option<VoiceAction> {
     action(heard, &NAME)
-        .filter(|(cmd, _)| matches!(*cmd, "pause" | "resume" | "up" | "down" | "skip"))
+        .filter(|(cmd, _)| matches!(*cmd, "pause" | "resume" | "up" | "down" | "volume" | "skip"))
 }
 
 fn google_request(pcm: &[u8]) -> Value {
@@ -813,7 +899,7 @@ impl Listener {
             }
         };
         drop(permit);
-        let Some((command, title)) = result else {
+        let Some((command, argument)) = result else {
             return;
         };
         let s = &self.server;
@@ -834,10 +920,15 @@ impl Listener {
             return;
         }
         let result = if matches!(command, "play" | "play_playlist") {
-            match select_tracks(&mut player, command == "play_playlist", &title) {
+            match select_tracks(&mut player, command == "play_playlist", &argument) {
                 Ok(()) => player.start(s).await,
                 Err(err) => Err(err),
             }
+        } else if command == "volume" {
+            argument
+                .parse::<u8>()
+                .context("Неверная громкость")
+                .and_then(|level| player.set_volume(level))
         } else {
             player.control(s, command).await
         };
@@ -930,7 +1021,10 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move { live_session(client, rx).await });
         timeout(Duration::from_secs(3), async {
-            server.next().await.unwrap().unwrap();
+            let init = server.next().await.unwrap().unwrap();
+            let setup: Value = serde_json::from_slice(&init.into_data()).unwrap();
+            assert_eq!(setup["setup"]["model"], "models/gemini-3.1-flash-live-preview");
+            assert!(setup["setup"]["inputAudioTranscription"].is_object());
             server.send(Message::text(r#"{"setupComplete":{}}"#)).await.unwrap();
             tx.send(Some(vec![1, 2])).unwrap();
             assert_eq!(server.next().await.unwrap().unwrap(), audio_frame(&[1,2]));
@@ -1033,6 +1127,34 @@ mod tests {
             assert!(simple_control(&format!("{}, {words}", *NAME)).is_none());
         }
         assert!(simple_control("пауза").is_none());
+    }
+
+    #[test]
+    fn exact_volume_accepts_numbers_and_words() {
+        for (request, level) in [
+            ("громкость 0%", "0"),
+            ("поставь громкость на сорок процентов", "40"),
+            ("установи громкость сто", "100"),
+            ("громкость двадцать пять процентов", "25"),
+            ("громкость 35", "35"),
+        ] {
+            assert_eq!(
+                action(&format!("Дима, {request}"), "Дима"),
+                Some(("volume", level.into()))
+            );
+        }
+        assert!(action("Дима, громкость 101", "Дима").is_none());
+        assert!(action("Дима, громкость -5", "Дима").is_none());
+        assert!(action("громкость 30", "Дима").is_none());
+        let mut call = json!({"name":"music","args":{"action":"volume","level":43}});
+        assert_eq!(
+            live_action(&call, "Дима, музыку на 43 процента", "Дима"),
+            Some(("volume", "43".into()))
+        );
+        for invalid in [json!(-1), json!(101), json!(null), json!(1.5)] {
+            call["args"]["level"] = invalid;
+            assert!(live_action(&call, "Дима, громкость", "Дима").is_none());
+        }
     }
 
     #[test]
