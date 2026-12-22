@@ -7,18 +7,32 @@ use serenity::{
 };
 use songbird::{
     Call, Config, CoreEvent, Event, EventContext, EventHandler,
-    driver::{Channels, DecodeConfig, DecodeMode, SampleRate},
+    driver::{
+        DecodeMode,
+        opus::{Channels as OpusChannels, Decoder as OpusDecoder},
+    },
+    packet::Packet,
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Weak},
-    time::Duration,
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, Semaphore},
     time::timeout,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+const SAMPLE_RATE: u32 = 16_000;
+const SECOND_BYTES: usize = SAMPLE_RATE as usize * 2;
+const MIN_PHRASE_BYTES: usize = SECOND_BYTES / 3;
+const MAX_PHRASE_BYTES: usize = SECOND_BYTES * 5;
+const MAX_FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * 120) / 1000;
+const SILENCE_GAP: Duration = Duration::from_millis(500);
 
 pub static URL: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("VOSK_URL").ok().filter(|s| !s.is_empty()));
@@ -33,10 +47,9 @@ pub static NAME: LazyLock<String> = LazyLock::new(|| {
 pub fn config() -> Config {
     let config = Config::default();
     if URL.is_some() {
-        config.decode_mode(DecodeMode::Decode(DecodeConfig::new(
-            Channels::Mono,
-            SampleRate::Hz16000,
-        )))
+        // Songbird 0.6.1 discards DAVE/padding bounds before its internal VoiceTick decoder.
+        // Decrypt here and decode from CoreEvent::RtpPacket, which preserves payload_offset/end_pad.
+        config.decode_mode(DecodeMode::Decrypt)
     } else {
         config.decode_mode(DecodeMode::Pass)
     }
@@ -80,32 +93,82 @@ async fn recognize(url: &str, pcm: Vec<u8>) -> Result<String> {
     Ok(text)
 }
 
+fn opus_payload(payload: &[u8], offset: usize, end_pad: usize) -> Option<&[u8]> {
+    let end = payload.len().checked_sub(end_pad)?;
+    let slice = payload.get(offset..end)?;
+    (!slice.is_empty()).then_some(slice)
+}
+
 #[derive(Default)]
 struct Phrase {
     pcm: Vec<u8>,
-    silence: u8,
+    last_packet: Option<Instant>,
 }
 
 impl Phrase {
-    fn push(&mut self, audio: Option<&[i16]>) -> Option<Vec<u8>> {
-        const SECOND: usize = 16000 * 2;
-        if let Some(samples) = audio {
-            self.silence = 0;
-            // Keep an overflow marker so a long conversation cannot trigger on its tail.
-            if self.pcm.len() <= SECOND * 5 {
-                self.pcm
-                    .extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-            }
-        } else if !self.pcm.is_empty() {
-            self.silence += 1;
-            if self.silence == 20 {
-                let pcm = std::mem::take(&mut self.pcm);
-                return (SECOND / 3..=SECOND * 5)
-                    .contains(&pcm.len())
-                    .then_some(pcm);
-            }
+    fn push(&mut self, samples: &[i16], now: Instant) {
+        if samples.is_empty() {
+            return;
         }
-        None
+        self.last_packet = Some(now);
+        // Keep an overflow marker so a long conversation cannot trigger on its tail.
+        if self.pcm.len() <= MAX_PHRASE_BYTES {
+            self.pcm
+                .extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        }
+    }
+
+    fn take_if_silent(&mut self, now: Instant) -> Option<Option<Vec<u8>>> {
+        let last = self.last_packet?;
+        if now.saturating_duration_since(last) < SILENCE_GAP {
+            return None;
+        }
+        self.last_packet = None;
+        let pcm = std::mem::take(&mut self.pcm);
+        Some(
+            (MIN_PHRASE_BYTES..=MAX_PHRASE_BYTES)
+                .contains(&pcm.len())
+                .then_some(pcm),
+        )
+    }
+}
+
+struct Speaker {
+    user: UserId,
+    decoder: OpusDecoder,
+    last_seq: Option<u16>,
+    phrase: Phrase,
+    pcm_buf: [i16; MAX_FRAME_SAMPLES],
+}
+
+impl Speaker {
+    fn new(user: UserId) -> Option<Self> {
+        let decoder = match OpusDecoder::new(SAMPLE_RATE, OpusChannels::Mono) {
+            Ok(decoder) => decoder,
+            Err(e) => {
+                eprintln!("Не удалось создать декодер Opus: {e}");
+                return None;
+            }
+        };
+        Some(Self {
+            user,
+            decoder,
+            last_seq: None,
+            phrase: Phrase::default(),
+            pcm_buf: [0; MAX_FRAME_SAMPLES],
+        })
+    }
+
+    fn push_rtp(&mut self, seq: u16, opus: &[u8], now: Instant) -> Result<bool, songbird::driver::opus::Error> {
+        if let Some(prev) = self.last_seq
+            && (seq.wrapping_sub(prev) as i16) <= 0
+        {
+            return Ok(false);
+        }
+        let samples = self.decoder.decode(opus, &mut self.pcm_buf, false)?;
+        self.last_seq = Some(seq);
+        self.phrase.push(&self.pcm_buf[..samples], now);
+        Ok(true)
     }
 }
 
@@ -114,7 +177,9 @@ struct Listener {
     ctx: Context,
     server: Arc<Server>,
     call: Weak<Mutex<Call>>,
-    speakers: Arc<Mutex<HashMap<u32, (UserId, Phrase)>>>,
+    speakers: Arc<Mutex<HashMap<u32, Speaker>>>,
+    saw_audio: Arc<AtomicBool>,
+    decode_errors: Arc<AtomicU64>,
 }
 
 pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>) {
@@ -123,15 +188,48 @@ pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>
         server: server.clone(),
         call: Arc::downgrade(call),
         speakers: Default::default(),
+        saw_audio: Arc::new(AtomicBool::new(false)),
+        decode_errors: Arc::new(AtomicU64::new(0)),
     };
-    let mut call = call.lock().await;
+    let mut guard = call.lock().await;
     for event in [
         CoreEvent::SpeakingStateUpdate,
         CoreEvent::ClientDisconnect,
-        CoreEvent::VoiceTick,
+        CoreEvent::RtpPacket,
     ] {
-        call.add_global_event(Event::Core(event), listener.clone());
+        guard.add_global_event(Event::Core(event), listener.clone());
     }
+    drop(guard);
+
+    println!("Голосовое прослушивание подключено (имя: {})", *NAME);
+
+    let flusher = listener.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            if flusher.call.upgrade().is_none() {
+                break;
+            }
+            let now = Instant::now();
+            let mut ready = Vec::new();
+            {
+                let mut speakers = flusher.speakers.lock().await;
+                for speaker in speakers.values_mut() {
+                    if let Some(maybe_pcm) = speaker.phrase.take_if_silent(now) {
+                        speaker.last_seq = None;
+                        if let Some(pcm) = maybe_pcm {
+                            ready.push((speaker.user, pcm));
+                        }
+                    }
+                }
+            }
+            for (user, pcm) in ready {
+                let handler = flusher.clone();
+                tokio::spawn(async move { handler.handle(user, pcm).await });
+            }
+        }
+    });
 }
 
 #[async_trait]
@@ -141,23 +239,39 @@ impl EventHandler for Listener {
         match event {
             EventContext::SpeakingStateUpdate(state) => {
                 let user = UserId::new(state.user_id?.0);
-                if speakers.get(&state.ssrc).map(|s| s.0) != Some(user) {
-                    speakers.insert(state.ssrc, (user, Phrase::default()));
+                if speakers.get(&state.ssrc).map(|s| s.user) != Some(user)
+                    && let Some(speaker) = Speaker::new(user)
+                {
+                    speakers.insert(state.ssrc, speaker);
                 }
             }
             EventContext::ClientDisconnect(state) => {
-                speakers.retain(|_, (id, _)| id.get() != state.user_id.0);
+                speakers.retain(|_, speaker| speaker.user.get() != state.user_id.0);
             }
-            EventContext::VoiceTick(tick) => {
-                for (ssrc, (user, phrase)) in speakers.iter_mut() {
-                    let audio = tick
-                        .speaking
-                        .get(ssrc)
-                        .and_then(|v| v.decoded_voice.as_deref());
-                    if let Some(pcm) = phrase.push(audio) {
-                        let listener = self.clone();
-                        let user = *user;
-                        tokio::spawn(async move { listener.handle(user, pcm).await });
+            EventContext::RtpPacket(data) => {
+                let rtp = data.rtp();
+                let ssrc = rtp.get_ssrc();
+                let Some(speaker) = speakers.get_mut(&ssrc) else {
+                    return None;
+                };
+                let Some(opus) =
+                    opus_payload(rtp.payload(), data.payload_offset, data.payload_end_pad)
+                else {
+                    return None;
+                };
+                let seq: u16 = rtp.get_sequence().into();
+                match speaker.push_rtp(seq, opus, Instant::now()) {
+                    Ok(true) => {
+                        if !self.saw_audio.swap(true, Ordering::Relaxed) {
+                            println!("Получен декодированный аудиопоток из голосового канала");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        let count = self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 || (count + 1).is_multiple_of(50) {
+                            eprintln!("Ошибка декодирования Opus (всего {}): {e}", count + 1);
+                        }
                     }
                 }
             }
@@ -174,10 +288,14 @@ impl Listener {
             return;
         };
         let Some(url) = URL.as_deref() else { return };
-        let text = match timeout(Duration::from_secs(4), recognize(url, pcm)).await {
+        let text = match timeout(Duration::from_secs(6), recognize(url, pcm)).await {
             Ok(Ok(text)) => text,
-            _ => {
-                eprintln!("Не удалось распознать речь через Vosk");
+            Ok(Err(e)) => {
+                eprintln!("Не удалось распознать речь через Vosk: {e:#}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("Таймаут распознавания речи через Vosk");
                 return;
             }
         };
@@ -187,13 +305,23 @@ impl Listener {
         };
         let s = &self.server;
         let mut player = s.state.lock().await;
-        if s.voice
+        if !s
+            .voice
             .get(s.id)
             .is_some_and(|call| self.call.ptr_eq(&Arc::downgrade(&call)))
-            && voice_channel(&self.ctx, s, user).await.is_ok()
-            && player.control(s, command).await.is_ok()
         {
-            player.refresh(s).await;
+            return;
+        }
+        if let Err(e) = voice_channel(&self.ctx, s, user).await {
+            eprintln!("Голосовая команда {command} отклонена: {e:#}");
+            return;
+        }
+        match player.control(s, command).await {
+            Ok(()) => {
+                println!("Голосовая команда выполнена: {command}");
+                player.refresh(s).await;
+            }
+            Err(e) => eprintln!("Голосовая команда {command} не выполнена: {e:#}"),
         }
     }
 }
@@ -201,6 +329,7 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use songbird::driver::opus::{Application, Encoder};
 
     #[tokio::test]
     async fn uses_final_transcript_instead_of_partial_guess() {
@@ -247,16 +376,51 @@ mod tests {
 
     #[test]
     fn finishes_once_after_silence_and_discards_long_speech() {
+        let start = Instant::now();
         let mut phrase = Phrase::default();
-        for ticks in [20, 251] {
-            for _ in 0..ticks {
-                assert!(phrase.push(Some(&[1; 320])).is_none());
+        for (ticks, should_emit) in [(20, true), (251, false)] {
+            for i in 0..ticks {
+                phrase.push(&[1; 320], start + Duration::from_millis(i * 20));
             }
-            for _ in 0..19 {
-                assert!(phrase.push(None).is_none());
-            }
-            assert_eq!(phrase.push(None).is_some(), ticks == 20);
-            assert!(phrase.push(None).is_none());
+            let last = start + Duration::from_millis((ticks - 1) * 20);
+            assert!(
+                phrase
+                    .take_if_silent(last + SILENCE_GAP - Duration::from_millis(1))
+                    .is_none()
+            );
+            assert_eq!(
+                phrase
+                    .take_if_silent(last + SILENCE_GAP)
+                    .map(|p| p.is_some()),
+                Some(should_emit)
+            );
+            assert!(phrase.take_if_silent(last + SILENCE_GAP * 2).is_none());
         }
+    }
+
+    #[test]
+    fn strips_extension_and_dave_trailer_before_decoding() {
+        assert!(opus_payload(&[], 0, 0).is_none());
+        assert!(opus_payload(&[1, 2, 3], 3, 0).is_none());
+        assert!(opus_payload(&[1, 2, 3], 0, 4).is_none());
+        assert!(opus_payload(&[1, 2, 3], 2, 2).is_none());
+
+        let mut encoder = Encoder::new(SAMPLE_RATE, OpusChannels::Mono, Application::Voip).unwrap();
+        let pcm_in: Vec<i16> = (0..320).map(|i| ((i * 127) % 1000) as i16).collect();
+        let mut packet = vec![0xAA; 8]; // Simulated RTP extension header.
+        let encoded = encoder.encode_vec(&pcm_in, 256).unwrap();
+        packet.extend_from_slice(&encoded);
+        packet.extend_from_slice(&[0u8; 8]); // Simulated DAVE auth tag.
+        packet.extend_from_slice(&[0x0b, 0xfa, 0xfa]); // Size + DAVE magic marker.
+
+        let opus = opus_payload(&packet, 8, 11).unwrap();
+        assert_eq!(opus, encoded.as_slice());
+
+        let mut speaker = Speaker::new(UserId::new(1)).unwrap();
+        let now = Instant::now();
+        assert!(speaker.push_rtp(10, opus, now).unwrap());
+        // Duplicate sequence numbers are ignored.
+        assert!(!speaker.push_rtp(10, opus, now).unwrap());
+        assert_eq!(speaker.phrase.pcm.len(), 320 * 2);
     }
 }
