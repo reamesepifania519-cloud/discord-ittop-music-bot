@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{
     sync::{Mutex, Semaphore},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -199,14 +199,32 @@ async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
     let mut token = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(key.trim())?;
     token.set_sensitive(true);
     request.headers_mut().insert("x-goog-api-key", token);
-    let (mut socket, _) = connect_async(request).await?;
+    let (socket, _) = timeout(Duration::from_secs(4), connect_async(request))
+        .await
+        .context("Таймаут подключения к Gemini Live")??;
+    live_session(socket, pcm).await
+}
+
+async fn live_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    pcm: &[u8],
+) -> Result<Option<VoiceAction>> {
     socket
         .send(Message::text(live_setup(&NAME).to_string()))
         .await?;
     let mut heard = String::new();
     let mut call = None;
-    while let Some(frame) = socket.next().await {
-        let frame = frame?;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut stage = "Таймаут инициализации Gemini Live";
+    loop {
+        let frame = match timeout_at(deadline, socket.next()).await {
+            Ok(frame) => frame.context("Gemini Live disconnected")??,
+            Err(_) if call.is_some() => {
+                eprintln!("Gemini Live пропустил команду без подтверждённого обращения");
+                return Ok(None);
+            }
+            Err(e) => return Err(e).context(stage),
+        };
         match frame {
             Message::Close(reason) => {
                 anyhow::bail!("Gemini Live closed: {:?}", reason.map(|r| r.code))
@@ -215,6 +233,9 @@ async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
             _ => continue,
         }
         let event: Value = serde_json::from_slice(&frame.into_data())?;
+        if event.get("error").is_some() {
+            anyhow::bail!("Gemini Live API error {}", event["error"]["code"]);
+        }
         if event.get("setupComplete").is_some() {
             socket
                 .send(Message::text(r#"{"realtimeInput":{"activityStart":{}}}"#))
@@ -232,6 +253,8 @@ async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
             socket
                 .send(Message::text(r#"{"realtimeInput":{"activityEnd":{}}}"#))
                 .await?;
+            deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+            stage = "Таймаут ответа Gemini Live после отправки звука";
             continue;
         }
         let content = &event["serverContent"];
@@ -245,19 +268,20 @@ async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
             if single["args"]["action"] == "ignore" {
                 return Ok(None);
             }
+            // A blocking tool call may never be followed by more transcript or turnComplete.
+            deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
             call = Some(single.clone());
         }
         if let Some(call) = &call
-            && normalize(&heard).contains(' ')
+            && (normalize(&heard).contains(' ')
+                || content["inputTranscription"]["finished"] == true)
         {
-            let _ = socket.close(None).await;
             return Ok(live_action(call, &heard, &NAME));
         }
         if content["turnComplete"] == true || event.get("toolCallCancellation").is_some() {
             return Ok(None);
         }
     }
-    anyhow::bail!("Gemini Live disconnected")
 }
 
 async fn voice_action(backend: &Backend, pcm: Vec<u8>) -> Result<Option<VoiceAction>> {
@@ -617,6 +641,31 @@ mod tests {
         let result = recognize(&url, vec![1, 0]).await.unwrap();
         server.await.unwrap();
         assert_eq!(action(&result, "Дима"), Some(("resume", String::new())));
+    }
+
+    #[tokio::test]
+    async fn live_bounds_wait_for_late_transcript() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        for addressed in [true, false] {
+            let (client, server) = tokio::io::duplex(8192);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let call =
+                json!({"toolCall":{"functionCalls":[{"name":"music","args":{"action":"pause"}}]}});
+            server.send(Message::text(call.to_string())).await.unwrap();
+            if addressed {
+                let transcript = json!({"serverContent":{"inputTranscription":{"text":format!("{}, пауза", *NAME)}}});
+                server
+                    .send(Message::text(transcript.to_string()))
+                    .await
+                    .unwrap();
+            }
+            let result = timeout(Duration::from_secs(2), live_session(client, &[]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, addressed.then(|| ("pause", String::new())));
+        }
     }
 
     #[test]
