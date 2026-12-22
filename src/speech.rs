@@ -53,7 +53,7 @@ static BACKEND: LazyLock<Option<Backend>> = LazyLock::new(|| {
 
 pub fn provider() -> Option<&'static str> {
     Some(match BACKEND.as_ref()? {
-        Backend::Google(_) => "Google Gemini",
+        Backend::Google(_) => "Gemini 4 Live",
         Backend::Vosk(_) => "Vosk",
     })
 }
@@ -139,58 +139,131 @@ fn select_tracks(player: &mut crate::player::Player, playlist: bool, name: &str)
     Ok(())
 }
 
-fn google_request(pcm: &[u8]) -> Value {
-    json!({
-        "model": "gemini-transcribe-1",
-        "store": false,
-        "input": [{"type":"audio", "mime_type":"audio/l16;rate=16000", "data":STANDARD.encode(pcm)}],
-        "generation_config": {"transcription_config": {
-            "language_codes":["ru-RU"], "custom_vocabulary":[NAME.as_str(), "пауза", "продолжи", "трек", "плейлист", "повтор", "перемешай очередь"]
-        }}
-    })
+type VoiceAction = (&'static str, String);
+const ACTIONS: &[&str] = &[
+    "pause",
+    "resume",
+    "skip",
+    "stop",
+    "one",
+    "all",
+    "off",
+    "up",
+    "down",
+    "shuffle",
+    "play",
+    "play_playlist",
+    "ignore",
+];
+
+fn live_setup(name: &str) -> Value {
+    let instructions = format!(
+        "Ты управляешь музыкой в Discord. Русская речь. Твоё имя — {name}. Вызови music ровно один раз, без ответа голосом. Определи намерение по смыслу, не требуй точных слов. Если речь не начинается с обращения по имени, просьба отрицается, неясна или это разговор, выбирай ignore. pause — временная пауза, resume — продолжить, skip — следующий трек, stop — остановить и очистить очередь, one/all/off — повтор трека/очереди/выключить повтор, up/down — громче/тише, shuffle — перемешать, play/play_playlist — включить песню/плейлист с указанным названием title. Не придумывай названия."
+    );
+    json!({"setup":{
+        "model":"models/gemini-4-live",
+        "generationConfig":{"responseModalities":["AUDIO"]},
+        "systemInstruction":{"parts":[{"text":instructions}]},
+        "inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[name,"пауза","музыку","потише"]},
+        "realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}},
+        "tools":[{"functionDeclarations":[{
+            "name":"music","description":"Choose a single music player command or ignore.",
+            "behavior":"BLOCKING",
+            "parameters":{"type":"OBJECT","required":["action"],"properties":{
+                "action":{"type":"STRING","enum":ACTIONS},
+                "title":{"type":"STRING","description":"Only the song or playlist title, without the command"}
+            }}
+        }]}]
+    }})
 }
 
-fn transcript(response: &Value) -> Result<String> {
-    anyhow::ensure!(
-        response["status"] == "completed",
-        "Google не завершил распознавание"
-    );
-    let steps = response["steps"]
-        .as_array()
-        .context("Нет steps в ответе Google")?;
-    let mut parts = Vec::new();
-    for step in steps.iter().filter(|step| step["type"] == "model_output") {
-        for part in step["content"]
-            .as_array()
-            .context("Нет content в ответе Google")?
-        {
-            if let Some(text) = part["text"].as_str() {
-                parts.push(text);
+fn live_action(call: &Value, heard: &str, name: &str) -> Option<VoiceAction> {
+    if call["name"] != "music" || !normalize(heard).starts_with(&format!("{} ", normalize(name))) {
+        return None;
+    }
+    let args = &call["args"];
+    let command = ACTIONS.iter().copied().find(|&a| args["action"] == a)?;
+    match command {
+        "ignore" => None,
+        "play" | "play_playlist" => {
+            let title = normalize(args["title"].as_str()?);
+            (!title.is_empty()).then_some((command, title))
+        }
+        _ => Some((command, String::new())),
+    }
+}
+
+async fn live(key: &str, pcm: &[u8]) -> Result<Option<VoiceAction>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into_client_request()?;
+    let mut token = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(key.trim())?;
+    token.set_sensitive(true);
+    request.headers_mut().insert("x-goog-api-key", token);
+    let (mut socket, _) = connect_async(request).await?;
+    socket
+        .send(Message::text(live_setup(&NAME).to_string()))
+        .await?;
+    let mut heard = String::new();
+    let mut call = None;
+    while let Some(frame) = socket.next().await {
+        let frame = frame?;
+        match frame {
+            Message::Close(reason) => {
+                anyhow::bail!("Gemini Live closed: {:?}", reason.map(|r| r.code))
             }
+            Message::Text(_) | Message::Binary(_) => (),
+            _ => continue,
+        }
+        let event: Value = serde_json::from_slice(&frame.into_data())?;
+        if event.get("setupComplete").is_some() {
+            socket
+                .send(Message::text(r#"{"realtimeInput":{"activityStart":{}}}"#))
+                .await?;
+            // Give Live enough silence to recognize both ends of a short command.
+            for chunk in [0u8; 9600]
+                .chunks(3200)
+                .chain(pcm.chunks(3200))
+                .chain([0u8; 25600].chunks(3200))
+            {
+                let audio = json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(chunk)}}});
+                socket.send(Message::text(audio.to_string())).await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            socket
+                .send(Message::text(r#"{"realtimeInput":{"activityEnd":{}}}"#))
+                .await?;
+            continue;
+        }
+        let content = &event["serverContent"];
+        if let Some(text) = content["inputTranscription"]["text"].as_str() {
+            heard.push_str(text);
+        }
+        if let Some(calls) = event["toolCall"]["functionCalls"].as_array() {
+            let [single] = calls.as_slice() else {
+                return Ok(None);
+            };
+            if single["args"]["action"] == "ignore" {
+                return Ok(None);
+            }
+            call = Some(single.clone());
+        }
+        if let Some(call) = &call
+            && normalize(&heard).contains(' ')
+        {
+            let _ = socket.close(None).await;
+            return Ok(live_action(call, &heard, &NAME));
+        }
+        if content["turnComplete"] == true || event.get("toolCallCancellation").is_some() {
+            return Ok(None);
         }
     }
-    Ok(parts.join(" "))
+    anyhow::bail!("Gemini Live disconnected")
 }
 
-async fn transcribe(backend: &Backend, pcm: Vec<u8>) -> Result<String> {
+async fn voice_action(backend: &Backend, pcm: Vec<u8>) -> Result<Option<VoiceAction>> {
     match backend {
-        Backend::Vosk(url) => recognize(url, pcm).await,
-        Backend::Google(key) => {
-            static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("HTTP client")
-            });
-            let response = CLIENT
-                .post("https://generativelanguage.googleapis.com/v1beta/interactions")
-                .header("x-goog-api-key", key.trim())
-                .json(&google_request(&pcm))
-                .send()
-                .await?
-                .error_for_status()?;
-            transcript(&response.json().await?)
-        }
+        Backend::Vosk(url) => Ok(action(&recognize(url, pcm).await?, &NAME)),
+        Backend::Google(key) => live(key, &pcm).await,
     }
 }
 
@@ -462,7 +535,7 @@ impl Listener {
             "Фраза отправлена в {service} ({:.2} с)",
             pcm.len() as f32 / SECOND_BYTES as f32
         );
-        let text = match timeout(Duration::from_secs(10), transcribe(backend, pcm)).await {
+        let result = match timeout(Duration::from_secs(12), voice_action(backend, pcm)).await {
             Ok(Ok(text)) => text,
             Ok(Err(e)) => {
                 eprintln!("Не удалось распознать речь через {service}: {e:#}");
@@ -474,7 +547,7 @@ impl Listener {
             }
         };
         drop(permit);
-        let Some((command, title)) = action(&text, &NAME) else {
+        let Some((command, title)) = result else {
             return;
         };
         let s = &self.server;
@@ -547,20 +620,24 @@ mod tests {
     }
 
     #[test]
-    fn google_transcribes_only_completed_outputs() {
-        let request = google_request(&[1, 0]);
-        assert_eq!(request["store"], false);
-        assert_eq!(request["input"][0]["data"], "AQA=");
-        let mut reply = json!({"status":"completed","steps":[
-            {"type":"user_input","content":[{"type":"audio"}]},
-            {"type":"model_output","content":[{"type":"text","text":"Дима, пауза!"}]}
-        ]});
+    fn live_requires_addressed_allowlisted_call() {
+        let mut call = json!({"name":"music","args":{"action":"down"}});
         assert_eq!(
-            action(&transcript(&reply).unwrap(), "Дима"),
-            Some(("pause", String::new()))
+            live_action(&call, "Дима, я собеседника не слышу, убавь немного", "Дима")
+                .unwrap()
+                .0,
+            "down"
         );
-        reply["status"] = json!("in_progress");
-        assert!(transcript(&reply).is_err());
+        assert!(live_action(&call, "Убавь немного", "Дима").is_none());
+        for cmd in ["delete", "ignore", "play"] {
+            call["args"]["action"] = json!(cmd);
+            assert!(live_action(&call, "Дима, включи", "Дима").is_none());
+        }
+        call["args"]["title"] = json!("Ёлки");
+        assert_eq!(
+            live_action(&call, "Дима, поставь Ёлки", "Дима").unwrap(),
+            ("play", "елки".into())
+        );
     }
 
     #[test]
