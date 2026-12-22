@@ -2,9 +2,12 @@
 set -eu
 
 case "${VOICE_ENABLED:-true}" in
-    false|0) unset VOSK_URL; echo "Голосовые команды выключены" ;;
+    false|0) unset VOSK_URL GEMINI_API_KEY; echo "Голосовые команды выключены" ;;
     true|1)
-        if [[ -z "${VOSK_URL:-}" && -n "${DISCORD_TOKEN:-}" ]]; then
+        GEMINI_API_KEY=${GEMINI_API_KEY:-}
+        if [[ -n "${GEMINI_API_KEY//[[:space:]]/}" ]]; then
+            echo "Голосовые команды включены (Google Gemini Transcribe)"
+        elif [[ -z "${VOSK_URL:-}" && -n "${DISCORD_TOKEN:-}" ]]; then
             export VOSK_URL=ws://127.0.0.1:2700
             env -i PATH="$PATH" HOME=/tmp OPENBLAS_NUM_THREADS=1 VOSK_SERVER_INTERFACE=127.0.0.1 \
                 python3 -B asr_server.py "$VOSK_MODEL_PATH" &

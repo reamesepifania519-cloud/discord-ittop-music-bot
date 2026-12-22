@@ -248,7 +248,7 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
             let first = !p.active();
             if first {
                 let call = s.voice.get_or_insert(s.id);
-                if speech::URL.is_some() {
+                if speech::provider().is_some() {
                     speech::listen(ctx, s, &call).await;
                 }
                 if let Err(e) = s.voice.join(s.id, channel).await {

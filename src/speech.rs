@@ -1,6 +1,8 @@
 use crate::{Server, voice_channel};
 use anyhow::{Context as _, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use serenity::{
     all::{Context, UserId},
     async_trait,
@@ -34,8 +36,27 @@ const MAX_PHRASE_BYTES: usize = SECOND_BYTES * 5;
 const MAX_FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * 120) / 1000;
 const SILENCE_GAP: Duration = Duration::from_millis(500);
 
-pub static URL: LazyLock<Option<String>> =
-    LazyLock::new(|| std::env::var("VOSK_URL").ok().filter(|s| !s.is_empty()));
+enum Backend {
+    Google(String),
+    Vosk(String),
+}
+
+static BACKEND: LazyLock<Option<Backend>> = LazyLock::new(|| {
+    if matches!(std::env::var("VOICE_ENABLED").as_deref(), Ok("false" | "0")) {
+        return None;
+    }
+    let read = |key| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    read("GEMINI_API_KEY")
+        .map(Backend::Google)
+        .or_else(|| read("VOSK_URL").map(Backend::Vosk))
+});
+
+pub fn provider() -> Option<&'static str> {
+    Some(match BACKEND.as_ref()? {
+        Backend::Google(_) => "Google Gemini",
+        Backend::Vosk(_) => "Vosk",
+    })
+}
 
 pub static NAME: LazyLock<String> = LazyLock::new(|| {
     std::env::var("VOICE_NAME")
@@ -46,7 +67,7 @@ pub static NAME: LazyLock<String> = LazyLock::new(|| {
 
 pub fn config() -> Config {
     let config = Config::default();
-    if URL.is_some() {
+    if BACKEND.is_some() {
         // Songbird 0.6.1 discards DAVE/padding bounds before its internal VoiceTick decoder.
         // Decrypt here and decode from CoreEvent::RtpPacket, which preserves payload_offset/end_pad.
         config.decode_mode(DecodeMode::Decrypt)
@@ -60,15 +81,69 @@ fn action(text: &str, name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return None;
     }
-    match text
-        .trim()
+    let normalized = text
         .to_lowercase()
-        .strip_prefix(&name)?
-        .strip_prefix(' ')?
-    {
+        .replace(['.', ',', '!', '?', ':', '—'], " ");
+    let words = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.strip_prefix(&name)?.strip_prefix(' ')? {
         "пауза" | "поставь на паузу" => Some("pause"),
         "продолжи" | "продолжай" => Some("resume"),
         _ => None,
+    }
+}
+
+fn google_request(pcm: &[u8]) -> Value {
+    json!({
+        "model": "gemini-transcribe-1",
+        "store": false,
+        "input": [{"type":"audio", "mime_type":"audio/l16;rate=16000", "data":STANDARD.encode(pcm)}],
+        "generation_config": {"transcription_config": {
+            "language_codes":["ru-RU"], "custom_vocabulary":[NAME.as_str(), "пауза", "продолжи"]
+        }}
+    })
+}
+
+fn transcript(response: &Value) -> Result<String> {
+    anyhow::ensure!(
+        response["status"] == "completed",
+        "Google не завершил распознавание"
+    );
+    let steps = response["steps"]
+        .as_array()
+        .context("Нет steps в ответе Google")?;
+    let mut parts = Vec::new();
+    for step in steps.iter().filter(|step| step["type"] == "model_output") {
+        for part in step["content"]
+            .as_array()
+            .context("Нет content в ответе Google")?
+        {
+            if let Some(text) = part["text"].as_str() {
+                parts.push(text);
+            }
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+async fn transcribe(backend: &Backend, pcm: Vec<u8>) -> Result<String> {
+    match backend {
+        Backend::Vosk(url) => recognize(url, pcm).await,
+        Backend::Google(key) => {
+            static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("HTTP client")
+            });
+            let response = CLIENT
+                .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .header("x-goog-api-key", key.trim())
+                .json(&google_request(&pcm))
+                .send()
+                .await?
+                .error_for_status()?;
+            transcript(&response.json().await?)
+        }
     }
 }
 
@@ -159,7 +234,12 @@ impl Speaker {
         })
     }
 
-    fn push_rtp(&mut self, seq: u16, opus: &[u8], now: Instant) -> Result<bool, songbird::driver::opus::Error> {
+    fn push_rtp(
+        &mut self,
+        seq: u16,
+        opus: &[u8],
+        now: Instant,
+    ) -> Result<bool, songbird::driver::opus::Error> {
         if let Some(prev) = self.last_seq
             && (seq.wrapping_sub(prev) as i16) <= 0
         {
@@ -256,7 +336,11 @@ impl EventHandler for Listener {
                 if speakers.get(&state.ssrc).map(|s| s.user) != Some(user)
                     && let Some(speaker) = Speaker::new(user)
                 {
-                    println!("Участник Speaking: ssrc={}, user_id={}", state.ssrc, user.get());
+                    println!(
+                        "Участник Speaking: ssrc={}, user_id={}",
+                        state.ssrc,
+                        user.get()
+                    );
                     speakers.insert(state.ssrc, speaker);
                 }
             }
@@ -323,19 +407,22 @@ impl Listener {
         let Ok(Ok(permit)) = timeout(Duration::from_secs(1), LIMIT.acquire()).await else {
             return;
         };
-        let Some(url) = URL.as_deref() else { return };
+        let Some(backend) = BACKEND.as_ref() else {
+            return;
+        };
+        let service = provider().unwrap();
         println!(
-            "Фраза отправлена в Vosk ({:.2} с)",
+            "Фраза отправлена в {service} ({:.2} с)",
             pcm.len() as f32 / SECOND_BYTES as f32
         );
-        let text = match timeout(Duration::from_secs(6), recognize(url, pcm)).await {
+        let text = match timeout(Duration::from_secs(10), transcribe(backend, pcm)).await {
             Ok(Ok(text)) => text,
             Ok(Err(e)) => {
-                eprintln!("Не удалось распознать речь через Vosk: {e:#}");
+                eprintln!("Не удалось распознать речь через {service}: {e:#}");
                 return;
             }
             Err(_) => {
-                eprintln!("Таймаут распознавания речи через Vosk");
+                eprintln!("Таймаут распознавания речи через {service}");
                 return;
             }
         };
@@ -402,6 +489,20 @@ mod tests {
         let result = recognize(&url, vec![1, 0]).await.unwrap();
         server.await.unwrap();
         assert_eq!(action(&result, "Дима"), Some("resume"));
+    }
+
+    #[test]
+    fn google_transcribes_only_completed_outputs() {
+        let request = google_request(&[1, 0]);
+        assert_eq!(request["store"], false);
+        assert_eq!(request["input"][0]["data"], "AQA=");
+        let mut reply = json!({"status":"completed","steps":[
+            {"type":"user_input","content":[{"type":"audio"}]},
+            {"type":"model_output","content":[{"type":"text","text":"Дима, пауза!"}]}
+        ]});
+        assert_eq!(action(&transcript(&reply).unwrap(), "Дима"), Some("pause"));
+        reply["status"] = json!("in_progress");
+        assert!(transcript(&reply).is_err());
     }
 
     #[test]
