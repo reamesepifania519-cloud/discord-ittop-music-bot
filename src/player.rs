@@ -4,10 +4,9 @@ use serenity::{all::*, async_trait};
 use songbird::{
     Songbird,
     events::{Event, EventContext, EventData, TrackEvent},
-    input::File,
     tracks::{Track, TrackHandle},
 };
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::Mutex;
 
 #[derive(Default, Copy, Clone, PartialEq, Debug)]
@@ -49,7 +48,7 @@ pub struct Player {
 
 pub struct Server {
     pub id: GuildId,
-    pub dir: PathBuf,
+    pub storage: crate::storage::Storage,
     pub voice: Arc<Songbird>,
     pub http: Arc<Http>,
     pub state: Mutex<Player>,
@@ -104,9 +103,9 @@ impl Player {
             let _ = server.voice.remove(server.id).await;
             return Ok(());
         };
-        let path = self.library.file(&server.dir, title)?;
+        let file = self.library.file(title)?;
         let call = server.voice.get(server.id).context("Бот отключён")?;
-        let mut track = Track::new(File::new(path).into());
+        let mut track = Track::new(server.storage.input(file));
 
         track.events.add_event(
             EventData::new(

@@ -1,10 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    io::Cursor,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::Cursor, path::Path};
 use symphonia::core::{
     codecs::{CODEC_TYPE_MP3, DecoderOptions},
     io::MediaSourceStream,
@@ -63,12 +59,18 @@ impl Library {
         fs::rename(tmp, dir.join("library.json")).await?;
         Ok(())
     }
-    pub fn file(&self, dir: &Path, title: &str) -> Result<PathBuf> {
-        Ok(dir.join(
-            self.tracks
-                .get(title)
-                .context("Трек не найден. См. /tracks")?,
-        ))
+    pub fn file(&self, title: &str) -> Result<&str> {
+        let file = self
+            .tracks
+            .get(title)
+            .context("Трек не найден. См. /tracks")?;
+        ensure!(
+            file.split_once('.').is_some_and(|(id, ext)| !id.is_empty()
+                && id.bytes().all(|v| v.is_ascii_digit())
+                && matches!(ext, "wav" | "mp3")),
+            "Повреждённое имя файла в библиотеке"
+        );
+        Ok(file)
     }
     pub fn append(&mut self, list: &str, title: &str) -> Result<()> {
         ensure!(
@@ -94,9 +96,11 @@ mod tests {
         lib.tracks.insert("a".into(), "123.wav".into());
         lib.append("mix", "a").unwrap();
         lib.save(&dir).await.unwrap();
-        let restored = Library::load(&dir).await.unwrap();
+        let mut restored = Library::load(&dir).await.unwrap();
         assert_eq!(restored.lists["mix"], ["a"]);
-        assert_eq!(restored.file(&dir, "a").unwrap(), dir.join("123.wav"));
+        assert_eq!(restored.file("a").unwrap(), "123.wav");
+        restored.tracks.insert("a".into(), "../123.wav".into());
+        assert!(restored.file("a").is_err());
         fs::remove_dir_all(dir).await.unwrap();
     }
     #[test]

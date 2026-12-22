@@ -2,13 +2,15 @@ mod import;
 mod library;
 mod player;
 mod speech;
+mod storage;
 use anyhow::{Context as _, Result, ensure};
-use library::{Library, validate_audio};
+use library::validate_audio;
 use player::{Player, Server};
 use serenity::{all::*, async_trait};
 use songbird::SerenityInit;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tokio::{fs, sync::Mutex};
+use storage::{S3, Storage};
+use tokio::sync::{Mutex, OnceCell};
 
 fn commands() -> Vec<CreateCommand> {
     use CommandOptionType::{Attachment, Integer, String};
@@ -66,27 +68,33 @@ fn commands() -> Vec<CreateCommand> {
 }
 
 #[derive(Default)]
-struct Bot(Mutex<HashMap<GuildId, Arc<Server>>>);
+struct Bot {
+    servers: Mutex<HashMap<GuildId, Arc<OnceCell<Arc<Server>>>>>,
+    s3: Option<Arc<S3>>,
+}
 
 impl Bot {
     async fn server(&self, ctx: &Context, id: GuildId) -> Result<Arc<Server>> {
-        let mut map = self.0.lock().await;
-        if let Some(server) = map.get(&id) {
-            return Ok(server.clone());
-        }
-        let dir = PathBuf::from("data").join(id.to_string());
-        let library = Library::load(&dir)
-            .await
-            .context("Не удалось открыть библиотеку")?;
-        let server = Arc::new(Server {
-            id,
-            dir,
-            voice: songbird::get(ctx).await.unwrap(),
-            http: ctx.http.clone(),
-            state: Mutex::new(Player::new(library)),
-        });
-        map.insert(id, server.clone());
-        Ok(server)
+        let cell = self.servers.lock().await.entry(id).or_default().clone();
+        cell.get_or_try_init(|| async {
+            let storage = Storage {
+                dir: PathBuf::from("data").join(id.to_string()),
+                s3: self.s3.clone(),
+            };
+            let library = storage
+                .load()
+                .await
+                .context("Не удалось открыть библиотеку")?;
+            Ok(Arc::new(Server {
+                id,
+                storage,
+                voice: songbird::get(ctx).await.unwrap(),
+                http: ctx.http.clone(),
+                state: Mutex::new(Player::new(library)),
+            }))
+        })
+        .await
+        .cloned()
     }
 }
 
@@ -167,14 +175,7 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
         ensure!(!p.library.tracks.contains_key(title), "Название уже занято");
         let mut lib = p.library.clone();
         lib.tracks.insert(title.to_owned(), filename.clone());
-        let path = s.dir.join(filename);
-        fs::write(&path, data)
-            .await
-            .context("Ошибка записи аудио")?;
-        if let Err(e) = lib.save(&s.dir).await {
-            let _ = fs::remove_file(path).await;
-            return Err(e.context("Ошибка сохранения библиотеки"));
-        }
+        s.storage.upload(&lib, &filename, data).await?;
         p.library = lib;
         return Ok(format!("Сохранено 🎵 {title}"));
     }
@@ -212,7 +213,8 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
                     lib.lists.remove(list);
                 }
             }
-            lib.save(&s.dir)
+            s.storage
+                .save(&lib)
                 .await
                 .context("Ошибка сохранения плейлиста")?;
             p.library = lib;
@@ -225,7 +227,7 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
         "play" | "play_playlist" => {
             let tracks = if name == "play" {
                 let title = arg("track")?;
-                p.library.file(&s.dir, title)?;
+                p.library.file(title)?;
                 vec![title.to_owned()]
             } else {
                 p.library
@@ -331,7 +333,10 @@ async fn main() -> Result<()> {
         token,
         GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES,
     )
-    .event_handler(Bot::default())
+    .event_handler(Bot {
+        s3: S3::from_env()?,
+        ..Default::default()
+    })
     .register_songbird_from_config(speech::config())
     .await?;
     let app = client.http.get_current_application_info().await?;
