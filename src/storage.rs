@@ -12,7 +12,20 @@ pub struct S3 {
     credentials: Credentials,
 }
 
-fn bucket_for(url: Url, name: String, region: String) -> Result<Bucket> {
+fn bucket_for(mut url: Url, name: String, region: String) -> Result<Bucket> {
+    ensure!(
+        !name.contains('/') && name.trim() == name,
+        "S3_BUCKET должен содержать только имя бакета без пути"
+    );
+    if url.host_str() == Some("s3.actimate.ru") {
+        if url.path().trim_matches('/') == name {
+            url.set_path("/");
+        }
+        ensure!(
+            url.path() == "/",
+            "Укажите S3_ENDPOINT=https://s3.actimate.ru без пути и имени бакета"
+        );
+    }
     let style = if url.host_str() == Some("t3.storageapi.dev") {
         UrlStyle::VirtualHost
     } else {
@@ -21,9 +34,21 @@ fn bucket_for(url: Url, name: String, region: String) -> Result<Bucket> {
     Ok(Bucket::new(url, style, name, region)?)
 }
 
+fn check_missing_object(body: &str) -> Result<()> {
+    ensure!(
+        !body.contains("<Code>NoSuchBucket</Code>"),
+        "S3 NoSuchBucket: бакет не найден. Проверьте S3_BUCKET и S3_ENDPOINT"
+    );
+    ensure!(
+        body.contains("<Code>NoSuchKey</Code>"),
+        "S3 HTTP 404: проверьте S3_ENDPOINT и имя существующего бакета S3_BUCKET"
+    );
+    Ok(())
+}
+
 impl S3 {
     pub fn from_env() -> Result<Option<Arc<Self>>> {
-        let read = |key| std::env::var(key).unwrap_or_default();
+        let read = |key| std::env::var(key).unwrap_or_default().trim().to_owned();
         let bucket = read("S3_BUCKET");
         let endpoint = read("S3_ENDPOINT");
         let region = read("S3_REGION");
@@ -45,6 +70,10 @@ impl S3 {
                 && url.query().is_none()
                 && url.fragment().is_none(),
             "Укажите HTTPS-адрес S3 без ключей и параметров"
+        );
+        println!(
+            "S3 endpoint: {}, bucket: {bucket:?}",
+            url.origin().ascii_serialization()
         );
         Ok(Some(Arc::new(Self {
             client: Client::builder()
@@ -76,6 +105,9 @@ impl S3 {
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            anyhow::bail!("S3 PUT 404: проверьте S3_ENDPOINT и имя существующего бакета S3_BUCKET");
+        }
         ensure!(
             response.status().is_success(),
             "S3 PUT: {}",
@@ -128,6 +160,8 @@ impl Storage {
             .await
             .map_err(reqwest::Error::without_url)?;
         if response.status() == StatusCode::NOT_FOUND {
+            let body = response.text().await.map_err(reqwest::Error::without_url)?;
+            check_missing_object(&body)?;
             if !fs::try_exists(self.dir.join("library.json")).await? {
                 return Ok(Library::default());
             }
@@ -205,6 +239,21 @@ mod tests {
     };
 
     #[test]
+    fn only_missing_catalog_allows_initialization() -> Result<()> {
+        check_missing_object("<Error><Code>NoSuchKey</Code></Error>")?;
+        assert!(check_missing_object("<Error><Code>NoSuchBucket</Code></Error>").is_err());
+        assert!(check_missing_object("404 page not found").is_err());
+        for endpoint in ["https://s3.actimate.ru", "https://s3.actimate.ru/songs/"] {
+            let bucket = bucket_for(Url::parse(endpoint)?, "songs".into(), "us-east-1".into())?;
+            let url = bucket
+                .get_object(None, "music/42/library.json")
+                .sign(Duration::from_secs(60));
+            assert_eq!(url.path(), "/songs/music/42/library.json");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn railway_bucket_uses_virtual_host() -> Result<()> {
         let bucket = bucket_for(
             Url::parse("https://t3.storageapi.dev")?,
@@ -274,6 +323,9 @@ mod tests {
                     }
                 }
                 let body: &[u8] = match (method, file) {
+                    ("GET", "library.json") if status.starts_with("404") => {
+                        b"<Error><Code>NoSuchKey</Code></Error>"
+                    }
                     ("GET", "library.json") => &catalog,
                     ("GET", _) => b"new",
                     _ => b"",
