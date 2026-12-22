@@ -1,0 +1,11 @@
+services:
+  bot:
+    environment:
+      VOSK_URL: ws://vosk:2700
+      VOICE_NAME: ${VOICE_NAME:-Дима}
+    depends_on:
+      - vosk
+  vosk:
+    build:
+      dockerfile: Dockerfile.vosk
+    restart: unless-stopped

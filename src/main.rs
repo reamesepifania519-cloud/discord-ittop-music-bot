@@ -1,6 +1,7 @@
 mod import;
 mod library;
 mod player;
+mod speech;
 use anyhow::{Context as _, Result, ensure};
 use library::{Library, validate_audio};
 use player::{Player, Server};
@@ -240,10 +241,14 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
             );
             let first = !p.active();
             if first {
-                s.voice
+                let call = s
+                    .voice
                     .join(s.id, channel)
                     .await
                     .context("Не удалось войти в голосовой канал. Проверьте права бота")?;
+                if speech::URL.is_some() {
+                    speech::listen(ctx, s, &call).await;
+                }
             }
             p.queue.items.extend(tracks);
             if first {
@@ -327,7 +332,7 @@ async fn main() -> Result<()> {
         GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES,
     )
     .event_handler(Bot::default())
-    .register_songbird()
+    .register_songbird_from_config(speech::config())
     .await?;
     let app = client.http.get_current_application_info().await?;
     client.http.set_application_id(app.id);

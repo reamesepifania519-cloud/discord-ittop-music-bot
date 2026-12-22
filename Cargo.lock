@@ -603,6 +603,7 @@ name = "discord-ittop-music"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",
@@ -610,6 +611,7 @@ dependencies = [
  "songbird",
  "symphonia",
  "tokio",
+ "tokio-tungstenite 0.26.2",
 ]
 
 [[package]]

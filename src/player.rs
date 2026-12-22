@@ -196,7 +196,14 @@ impl Player {
                 next,
                 false,
             )
-            .footer(CreateEmbedFooter::new(format!("Повтор · {mode}")));
+            .footer(CreateEmbedFooter::new(if crate::speech::URL.is_some() {
+                format!(
+                    "Повтор · {mode} · Распознавание речи включено · «{}, пауза»",
+                    *crate::speech::NAME
+                )
+            } else {
+                format!("Повтор · {mode}")
+            }));
         let button = |id, label, style| CreateButton::new(id).label(label).style(style);
         let row = CreateActionRow::Buttons(vec![
             button(
