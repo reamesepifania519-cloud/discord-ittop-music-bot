@@ -1,5 +1,6 @@
 use crate::library::Library;
 use anyhow::{Context as _, Result, ensure};
+use rand::seq::SliceRandom;
 use serenity::{all::*, async_trait};
 use songbird::{
     Songbird,
@@ -23,6 +24,20 @@ pub struct Queue {
     pub repeat: Repeat,
 }
 impl Queue {
+    pub fn check_capacity(&self, count: usize) -> Result<()> {
+        ensure!(
+            self.items.len() + count <= 500,
+            "В очереди может быть до 500 треков"
+        );
+        Ok(())
+    }
+
+    fn shuffle(&mut self) {
+        if let Some((_, rest)) = self.items.make_contiguous().split_first_mut() {
+            rest.shuffle(&mut rand::rng());
+        }
+    }
+
     fn advance(&mut self, skip: bool, failed: bool) {
         if self.repeat == Repeat::One && !skip && !failed {
             return;
@@ -42,6 +57,7 @@ pub struct Player {
     pub queue: Queue,
     handle: Option<TrackHandle>,
     paused: bool,
+    volume: u8,
     generation: u64,
     panel: Option<(ChannelId, MessageId)>,
 }
@@ -86,6 +102,7 @@ impl Player {
     pub fn new(library: Library) -> Self {
         Self {
             library,
+            volume: 100,
             ..Default::default()
         }
     }
@@ -100,12 +117,14 @@ impl Player {
         }
         let Some(title) = self.queue.items.front() else {
             self.queue.repeat = Repeat::Off;
+            self.volume = 100;
             let _ = server.voice.remove(server.id).await;
             return Ok(());
         };
         let file = self.library.file(title)?;
         let call = server.voice.get(server.id).context("Бот отключён")?;
-        let mut track = Track::new(server.storage.input(file));
+        let mut track =
+            Track::new(server.storage.input(file)).volume(f32::from(self.volume) / 100.0);
 
         track.events.add_event(
             EventData::new(
@@ -130,6 +149,20 @@ impl Player {
                 if pause { track.pause() } else { track.play() }
                     .map_err(|_| anyhow::anyhow!("Трек уже завершён"))?;
                 self.paused = pause;
+            }
+            "shuffle" => self.queue.shuffle(),
+            "up" | "down" => {
+                let volume = if action == "up" {
+                    (self.volume + 10).min(100)
+                } else {
+                    self.volume.saturating_sub(10)
+                };
+                self.handle
+                    .as_ref()
+                    .unwrap()
+                    .set_volume(f32::from(volume) / 100.0)
+                    .map_err(|_| anyhow::anyhow!("Трек уже завершён"))?;
+                self.volume = volume;
             }
             "skip" | "stop" => {
                 if action == "stop" {
@@ -198,8 +231,8 @@ impl Player {
             .footer(CreateEmbedFooter::new(
                 if let Some(provider) = crate::speech::provider() {
                     format!(
-                        "Повтор · {mode} · Распознавание речи через {provider} · «{}, пауза»",
-                        *crate::speech::NAME
+                        "Громкость {}% · Повтор · {mode} · Распознавание речи через {provider} · «{}, пауза»",
+                        self.volume, *crate::speech::NAME
                     )
                 } else {
                     format!("Повтор · {mode}")
@@ -276,6 +309,20 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shuffle_keeps_current_and_all_pending_tracks() {
+        let mut q = Queue {
+            items: ["X", "A", "B", "C"].map(String::from).into(),
+            ..Default::default()
+        };
+        q.shuffle();
+        assert_eq!(q.items.pop_front().unwrap(), "X");
+        q.items.make_contiguous().sort();
+        assert_eq!(q.items, ["A", "B", "C"]);
+        assert!(q.check_capacity(497).is_ok());
+        assert!(q.check_capacity(498).is_err());
+    }
+
     #[test]
     fn looping() {
         let mut q = Queue {

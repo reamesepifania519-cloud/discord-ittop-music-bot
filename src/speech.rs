@@ -76,20 +76,67 @@ pub fn config() -> Config {
     }
 }
 
-fn action(text: &str, name: &str) -> Option<&'static str> {
-    let name = name.trim().to_lowercase();
-    if name.is_empty() {
-        return None;
+fn normalize(text: &str) -> String {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn action(text: &str, name: &str) -> Option<(&'static str, String)> {
+    let words = normalize(text);
+    let command = words.strip_prefix(&normalize(name))?.strip_prefix(' ')?;
+    let control = match command {
+        "пауза" | "поставь на паузу" => "pause",
+        "продолжи" | "продолжай" | "сними с паузы" => "resume",
+        "далее" | "следующий" | "следующий трек" | "пропусти" | "пропусти трек" => {
+            "skip"
+        }
+        "стоп" | "останови музыку" => "stop",
+        "включи повтор" | "повторяй трек" | "включи повтор трека" => {
+            "one"
+        }
+        "включи повтор очереди" | "повторяй очередь" => "all",
+        "выключи повтор" | "отключи повтор" => "off",
+        "потише" | "тише" | "сделай потише" => "down",
+        "погромче" | "громче" | "сделай погромче" => "up",
+        "перемешай" | "перемешай очередь" => "shuffle",
+        _ => {
+            let title = command.strip_prefix("включи ")?;
+            if let Some(list) = title.strip_prefix("плейлист ") {
+                return Some(("play_playlist", list.into()));
+            }
+            return Some(("play", title.strip_prefix("трек ").unwrap_or(title).into()));
+        }
+    };
+    Some((control, String::new()))
+}
+
+fn select_tracks(player: &mut crate::player::Player, playlist: bool, name: &str) -> Result<()> {
+    let lib = &player.library;
+    fn unique<'a>(names: impl Iterator<Item = &'a String>, name: &str) -> Result<&'a String> {
+        let mut matches = names.filter(|title| normalize(title) == name);
+        let title = matches.next().context("Название не найдено")?;
+        anyhow::ensure!(matches.next().is_none(), "Неоднозначное название");
+        Ok(title)
     }
-    let normalized = text
-        .to_lowercase()
-        .replace(['.', ',', '!', '?', ':', '—'], " ");
-    let words = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    match words.strip_prefix(&name)?.strip_prefix(' ')? {
-        "пауза" | "поставь на паузу" => Some("pause"),
-        "продолжи" | "продолжай" => Some("resume"),
-        _ => None,
+    let tracks = if playlist {
+        lib.lists[unique(lib.lists.keys(), name)?].as_slice()
+    } else {
+        std::slice::from_ref(unique(lib.tracks.keys(), name)?)
+    };
+    anyhow::ensure!(!tracks.is_empty(), "Плейлист пуст");
+    for track in tracks {
+        lib.file(track)?;
     }
+    player.queue.check_capacity(tracks.len() - 1)?;
+    player.queue.items.pop_front();
+    for track in tracks.iter().rev() {
+        player.queue.items.push_front(track.clone());
+    }
+    Ok(())
 }
 
 fn google_request(pcm: &[u8]) -> Value {
@@ -98,7 +145,7 @@ fn google_request(pcm: &[u8]) -> Value {
         "store": false,
         "input": [{"type":"audio", "mime_type":"audio/l16;rate=16000", "data":STANDARD.encode(pcm)}],
         "generation_config": {"transcription_config": {
-            "language_codes":["ru-RU"], "custom_vocabulary":[NAME.as_str(), "пауза", "продолжи"]
+            "language_codes":["ru-RU"], "custom_vocabulary":[NAME.as_str(), "пауза", "продолжи", "трек", "плейлист", "повтор", "перемешай очередь"]
         }}
     })
 }
@@ -427,7 +474,7 @@ impl Listener {
             }
         };
         drop(permit);
-        let Some(command) = action(&text, &NAME) else {
+        let Some((command, title)) = action(&text, &NAME) else {
             return;
         };
         let s = &self.server;
@@ -443,7 +490,15 @@ impl Listener {
             eprintln!("Голосовая команда {command} отклонена: {e:#}");
             return;
         }
-        match player.control(s, command).await {
+        let result = if matches!(command, "play" | "play_playlist") {
+            match select_tracks(&mut player, command == "play_playlist", &title) {
+                Ok(()) => player.start(s).await,
+                Err(err) => Err(err),
+            }
+        } else {
+            player.control(s, command).await
+        };
+        match result {
             Ok(()) => {
                 println!("Голосовая команда выполнена: {command}");
                 player.refresh(s).await;
@@ -488,7 +543,7 @@ mod tests {
         });
         let result = recognize(&url, vec![1, 0]).await.unwrap();
         server.await.unwrap();
-        assert_eq!(action(&result, "Дима"), Some("resume"));
+        assert_eq!(action(&result, "Дима"), Some(("resume", String::new())));
     }
 
     #[test]
@@ -500,19 +555,63 @@ mod tests {
             {"type":"user_input","content":[{"type":"audio"}]},
             {"type":"model_output","content":[{"type":"text","text":"Дима, пауза!"}]}
         ]});
-        assert_eq!(action(&transcript(&reply).unwrap(), "Дима"), Some("pause"));
+        assert_eq!(
+            action(&transcript(&reply).unwrap(), "Дима"),
+            Some(("pause", String::new()))
+        );
         reply["status"] = json!("in_progress");
         assert!(transcript(&reply).is_err());
     }
 
     #[test]
     fn requires_full_addressed_command() {
-        assert_eq!(action("дима пауза ", "Дима"), Some("pause"));
-        assert_eq!(action("лира продолжи", "Лира"), Some("resume"));
+        assert_eq!(
+            action("дима пауза ", "Дима"),
+            Some(("pause", String::new()))
+        );
+        assert_eq!(
+            action("лира продолжи", "Лира"),
+            Some(("resume", String::new()))
+        );
         for text in ["пауза", "дима не пауза", "дима пауза потом", "лира пауза"]
         {
             assert_eq!(action(text, "дима"), None);
         }
+    }
+
+    #[test]
+    fn addressed_controls_and_library_selection() {
+        for (phrase, expected) in [
+            ("следующий трек", "skip"),
+            ("стоп", "stop"),
+            ("включи повтор", "one"),
+            ("включи повтор очереди", "all"),
+            ("выключи повтор", "off"),
+            ("сделай потише", "down"),
+            ("погромче", "up"),
+            ("перемешай очередь", "shuffle"),
+        ] {
+            assert_eq!(
+                action(&format!("Дима, {phrase}!"), "Дима").unwrap().0,
+                expected
+            );
+        }
+        let mut p = crate::player::Player::default();
+        p.library.tracks.insert("Ёлки".into(), "1.mp3".into());
+        p.library.tracks.insert("Море".into(), "2.wav".into());
+        p.library.append("Мой микс", "Ёлки").unwrap();
+        p.library.append("Мой микс", "Море").unwrap();
+        p.queue.items = ["старый".into(), "потом".into()].into();
+        let (cmd, title) = action("Дима, включи плейлист «Мой микс»", "Дима").unwrap();
+        assert_eq!(cmd, "play_playlist");
+        select_tracks(&mut p, true, &title).unwrap();
+        assert_eq!(p.queue.items, ["Ёлки", "Море", "потом"]);
+        let (cmd, title) = action("Дима, включи елки.", "Дима").unwrap();
+        assert_eq!(cmd, "play");
+        select_tracks(&mut p, false, &title).unwrap();
+        p.library.tracks.insert("Елки!".into(), "3.wav".into());
+        assert!(select_tracks(&mut p, false, &title).is_err());
+        assert_eq!(p.queue.items, ["Ёлки", "Море", "потом"]);
     }
 
     #[test]

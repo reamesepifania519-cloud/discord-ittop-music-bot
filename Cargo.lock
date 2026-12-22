@@ -649,6 +649,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures-util",
+ "rand 0.9.5",
  "reqwest",
  "rusty-s3",
  "serde",

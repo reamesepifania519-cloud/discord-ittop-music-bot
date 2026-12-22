@@ -241,10 +241,7 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
                     .clone()
             };
             let count = tracks.len();
-            ensure!(
-                p.queue.items.len() + count <= 500,
-                "В очереди может быть до 500 треков"
-            );
+            p.queue.check_capacity(count)?;
             let first = !p.active();
             if first {
                 let call = s.voice.get_or_insert(s.id);
