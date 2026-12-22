@@ -71,6 +71,7 @@ fn commands() -> Vec<CreateCommand> {
 struct Bot {
     servers: Mutex<HashMap<GuildId, Arc<OnceCell<Arc<Server>>>>>,
     s3: Option<Arc<S3>>,
+    data_dir: PathBuf,
 }
 
 impl Bot {
@@ -78,7 +79,7 @@ impl Bot {
         let cell = self.servers.lock().await.entry(id).or_default().clone();
         cell.get_or_try_init(|| async {
             let storage = Storage {
-                dir: PathBuf::from("data").join(id.to_string()),
+                dir: self.data_dir.join(id.to_string()),
                 s3: self.s3.clone(),
             };
             let library = storage
@@ -146,6 +147,9 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
     };
     let number = option("page").and_then(|v| v.as_i64()).unwrap_or(1) as usize;
     let name = c.data.name.as_str();
+    if matches!(name, "upload" | "playlist_add" | "playlist_remove") {
+        s.storage.check_persistence()?;
+    }
     if name == "upload" {
         let title = arg("track")?;
         let _permit = import::permit()?;
@@ -329,12 +333,22 @@ impl EventHandler for Bot {
 #[tokio::main]
 async fn main() -> Result<()> {
     let token = std::env::var("DISCORD_TOKEN").context("Задайте DISCORD_TOKEN")?;
+    let s3 = S3::from_env()?;
+    let data_dir = storage::railway_volume().unwrap_or_else(|| PathBuf::from("data"));
+    if s3.is_some() {
+        println!("Хранилище музыки и плейлистов: S3");
+    } else if storage::temporary_disk() {
+        eprintln!("Нет S3 или Railway Volume. Загрузка песен и изменение плейлистов отключены");
+    } else {
+        println!("Хранилище музыки и плейлистов: {}", data_dir.display());
+    }
     let mut client = Client::builder(
         token,
         GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES,
     )
     .event_handler(Bot {
-        s3: S3::from_env()?,
+        s3,
+        data_dir,
         ..Default::default()
     })
     .register_songbird_from_config(speech::config())

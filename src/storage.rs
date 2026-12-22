@@ -12,6 +12,15 @@ pub struct S3 {
     credentials: Credentials,
 }
 
+fn bucket_for(url: Url, name: String, region: String) -> Result<Bucket> {
+    let style = if url.host_str() == Some("t3.storageapi.dev") {
+        UrlStyle::VirtualHost
+    } else {
+        UrlStyle::Path
+    };
+    Ok(Bucket::new(url, style, name, region)?)
+}
+
 impl S3 {
     pub fn from_env() -> Result<Option<Arc<Self>>> {
         let read = |key| std::env::var(key).unwrap_or_default();
@@ -43,7 +52,7 @@ impl S3 {
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(30))
                 .build()?,
-            bucket: Bucket::new(url, UrlStyle::Path, bucket, region)?,
+            bucket: bucket_for(url, bucket, region)?,
             credentials: Credentials::new(key, secret),
         })))
     }
@@ -76,12 +85,30 @@ impl S3 {
     }
 }
 
+pub fn railway_volume() -> Option<PathBuf> {
+    std::env::var_os("RAILWAY_VOLUME_MOUNT_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+pub fn temporary_disk() -> bool {
+    std::env::var_os("RAILWAY_SERVICE_ID").is_some() && railway_volume().is_none()
+}
+
 pub struct Storage {
     pub dir: PathBuf,
     pub s3: Option<Arc<S3>>,
 }
 
 impl Storage {
+    pub fn check_persistence(&self) -> Result<()> {
+        ensure!(
+            self.s3.is_some() || !temporary_disk(),
+            "У Railway временный диск. Подключите S3 или Railway Volume к /app/data для сохранения песен и плейлистов"
+        );
+        Ok(())
+    }
+
     fn key(&self, file: &str) -> String {
         format!(
             "music/{}/{}",
@@ -177,6 +204,21 @@ mod tests {
         net::TcpListener,
     };
 
+    #[test]
+    fn railway_bucket_uses_virtual_host() -> Result<()> {
+        let bucket = bucket_for(
+            Url::parse("https://t3.storageapi.dev")?,
+            "music-123".into(),
+            "auto".into(),
+        )?;
+        let url = bucket
+            .get_object(None, "music/42/library.json")
+            .sign(Duration::from_secs(60));
+        assert_eq!(url.host_str(), Some("music-123.t3.storageapi.dev"));
+        assert_eq!(url.path(), "/music/42/library.json");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn migrate_upload_reload_and_stream() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -188,7 +230,7 @@ mod tests {
             dir: dir.clone(),
             s3: Some(Arc::new(S3 {
                 client: Client::builder().no_proxy().build()?,
-                bucket: Bucket::new(url, UrlStyle::Path, "songs", "us-east-1")?,
+                bucket: bucket_for(url, "songs".into(), "us-east-1".into())?,
                 credentials: Credentials::new("test", "secret"),
             })),
         };
@@ -199,6 +241,7 @@ mod tests {
                 ("PUT", "1.wav", "200 OK"),
                 ("PUT", "library.json", "200 OK"),
                 ("PUT", "2.mp3", "200 OK"),
+                ("PUT", "library.json", "200 OK"),
                 ("PUT", "library.json", "200 OK"),
                 ("GET", "library.json", "200 OK"),
                 ("GET", "2.mp3", "200 OK"),
@@ -258,8 +301,17 @@ mod tests {
         fs::remove_dir_all(dir.parent().unwrap()).await?;
         library.tracks.insert("b".into(), "2.mp3".into());
         storage.upload(&library, "2.mp3", b"new".to_vec()).await?;
+        library.append("mix", "b")?;
+        storage.save(&library).await?;
+        drop(library);
+        let storage = Storage {
+            dir: dir.clone(),
+            s3: storage.s3,
+        };
         let restored = storage.load().await?;
-        assert_eq!(restored.lists["mix"], ["a"]);
+        assert_eq!(restored.lists["mix"], ["a", "b"]);
+        assert_eq!(restored.file("a")?, "1.wav");
+        assert_eq!(restored.file("b")?, "2.mp3");
         storage.input(restored.file("b")?).make_live_async().await?;
         assert!(storage.load().await.is_err());
         assert!(!dir.exists());
