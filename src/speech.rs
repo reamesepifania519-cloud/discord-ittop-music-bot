@@ -178,6 +178,10 @@ struct Listener {
     server: Arc<Server>,
     call: Weak<Mutex<Call>>,
     speakers: Arc<Mutex<HashMap<u32, Speaker>>>,
+    saw_speaking: Arc<AtomicBool>,
+    saw_rtp: Arc<AtomicBool>,
+    saw_unknown_ssrc: Arc<AtomicBool>,
+    saw_empty_opus: Arc<AtomicBool>,
     saw_audio: Arc<AtomicBool>,
     decode_errors: Arc<AtomicU64>,
 }
@@ -188,6 +192,10 @@ pub async fn listen(ctx: &Context, server: &Arc<Server>, call: &Arc<Mutex<Call>>
         server: server.clone(),
         call: Arc::downgrade(call),
         speakers: Default::default(),
+        saw_speaking: Arc::new(AtomicBool::new(false)),
+        saw_rtp: Arc::new(AtomicBool::new(false)),
+        saw_unknown_ssrc: Arc::new(AtomicBool::new(false)),
+        saw_empty_opus: Arc::new(AtomicBool::new(false)),
         saw_audio: Arc::new(AtomicBool::new(false)),
         decode_errors: Arc::new(AtomicU64::new(0)),
     };
@@ -238,10 +246,17 @@ impl EventHandler for Listener {
         let mut speakers = self.speakers.lock().await;
         match event {
             EventContext::SpeakingStateUpdate(state) => {
-                let user = UserId::new(state.user_id?.0);
+                let Some(user_id) = state.user_id else {
+                    if !self.saw_speaking.swap(true, Ordering::Relaxed) {
+                        println!("Событие Speaking без user_id: ssrc={}", state.ssrc);
+                    }
+                    return None;
+                };
+                let user = UserId::new(user_id.0);
                 if speakers.get(&state.ssrc).map(|s| s.user) != Some(user)
                     && let Some(speaker) = Speaker::new(user)
                 {
+                    println!("Участник Speaking: ssrc={}, user_id={}", state.ssrc, user.get());
                     speakers.insert(state.ssrc, speaker);
                 }
             }
@@ -251,12 +266,33 @@ impl EventHandler for Listener {
             EventContext::RtpPacket(data) => {
                 let rtp = data.rtp();
                 let ssrc = rtp.get_ssrc();
+                if !self.saw_rtp.swap(true, Ordering::Relaxed) {
+                    println!(
+                        "Получен первый RTP-пакет: ssrc={ssrc}, len={}, offset={}, end_pad={}",
+                        rtp.payload().len(),
+                        data.payload_offset,
+                        data.payload_end_pad
+                    );
+                }
                 let Some(speaker) = speakers.get_mut(&ssrc) else {
+                    if !self.saw_unknown_ssrc.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "RTP-пакет от неизвестного ssrc={ssrc} (SpeakingStateUpdate не получен)"
+                        );
+                    }
                     return None;
                 };
                 let Some(opus) =
                     opus_payload(rtp.payload(), data.payload_offset, data.payload_end_pad)
                 else {
+                    if !self.saw_empty_opus.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "Пустой или неверный Opus-срез: ssrc={ssrc}, len={}, offset={}, end_pad={}",
+                            rtp.payload().len(),
+                            data.payload_offset,
+                            data.payload_end_pad
+                        );
+                    }
                     return None;
                 };
                 let seq: u16 = rtp.get_sequence().into();
@@ -288,6 +324,10 @@ impl Listener {
             return;
         };
         let Some(url) = URL.as_deref() else { return };
+        println!(
+            "Фраза отправлена в Vosk ({:.2} с)",
+            pcm.len() as f32 / SECOND_BYTES as f32
+        );
         let text = match timeout(Duration::from_secs(6), recognize(url, pcm)).await {
             Ok(Ok(text)) => text,
             Ok(Err(e)) => {

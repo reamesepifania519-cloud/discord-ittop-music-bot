@@ -247,13 +247,14 @@ async fn command(ctx: &Context, s: &Arc<Server>, c: &CommandInteraction) -> Resu
             );
             let first = !p.active();
             if first {
-                let call = s
-                    .voice
-                    .join(s.id, channel)
-                    .await
-                    .context("Не удалось войти в голосовой канал. Проверьте права бота")?;
+                let call = s.voice.get_or_insert(s.id);
                 if speech::URL.is_some() {
                     speech::listen(ctx, s, &call).await;
+                }
+                if let Err(e) = s.voice.join(s.id, channel).await {
+                    let _ = s.voice.remove(s.id).await;
+                    return Err(e)
+                        .context("Не удалось войти в голосовой канал. Проверьте права бота");
                 }
             }
             p.queue.items.extend(tracks);
@@ -332,6 +333,11 @@ impl EventHandler for Bot {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_target(true)
+        .with_ansi(false)
+        .try_init();
     let token = std::env::var("DISCORD_TOKEN").context("Задайте DISCORD_TOKEN")?;
     let s3 = S3::from_env()?;
     let data_dir = storage::railway_volume().unwrap_or_else(|| PathBuf::from("data"));
